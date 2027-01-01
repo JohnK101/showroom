@@ -8,6 +8,18 @@
 *{box-sizing:border-box;margin:0;padding:0}
 :root{--bg:#0e0b14;--panel:#1a1524;--line:#2e2640;--text:#f3eefa;--dim:#a99fbb;--pink:#ff6b9a}
 body{background:var(--bg);color:var(--text);font:15px/1.4 system-ui,sans-serif;height:100vh;height:100dvh;overflow:hidden}
+button:disabled,input:disabled{opacity:.45;cursor:not-allowed}
+#syncbar{display:grid;grid-template-columns:auto auto minmax(60px,1fr) auto;align-items:center;gap:8px;padding:8px 10px;background:#15111d;border-top:1px solid var(--line)}
+#timeline{width:100%;accent-color:var(--pink);padding:0;min-width:40px}
+#clock{font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;white-space:nowrap}
+#camLayer{position:absolute;inset:0;pointer-events:none;z-index:5;overflow:hidden}
+.cam{position:absolute;width:clamp(76px,12vw,126px);aspect-ratio:1;border:2px solid #f3eefa;border-radius:50%;overflow:hidden;background:#211a2c;box-shadow:0 8px 28px #0009;pointer-events:auto;touch-action:none;cursor:grab}
+.cam:active{cursor:grabbing}.cam video{width:100%;height:100%;object-fit:cover}.cam .camname{position:absolute;bottom:0;left:0;right:0;text-align:center;background:#0009;font-size:11px;padding:3px}
+#localCam{right:12px;bottom:12px;border-color:var(--pink)}#remoteCam{right:calc(clamp(76px,12vw,126px) + 22px);bottom:12px}
+#callbar{display:flex;gap:6px;flex-wrap:wrap;padding:7px 10px;background:#15111d;border-top:1px solid var(--line)}#callbar button{padding:7px 10px;font-size:13px}
+#sidehead{display:flex;align-items:center;justify-content:space-between;padding:10px;border-bottom:1px solid var(--line);gap:8px}
+#people{padding:0;border:0}#log{display:flex;flex-direction:column;gap:8px}#log>div{background:#211a2c;border:1px solid #30283d;border-radius:12px;padding:8px 10px;max-width:95%}#log>div.mine{align-self:flex-end;background:#332033}#log .meta{display:block;color:var(--dim);font-size:11px;margin-bottom:2px}#log .sys{align-self:center;background:transparent;border:0;text-align:center}
+#chatForm{border-top:1px solid var(--line);padding-bottom:max(8px,env(safe-area-inset-bottom))}
 button,input{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:10px 12px}
 button{cursor:pointer;white-space:nowrap}
 button.main{background:var(--pink);border-color:var(--pink);color:#220812;font-weight:600}
@@ -16,11 +28,11 @@ input{font-size:16px;min-width:0;flex:1}
 #join{position:fixed;inset:0;z-index:10;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px}
 #join form{display:flex;flex-direction:column;gap:12px;width:100%;max-width:320px;text-align:center}
 #join input{flex:none}
-#app{display:grid;grid-template-columns:1fr 320px;grid-template-rows:minmax(0,1fr);height:100%}
+#app{display:grid;grid-template-columns:1fr 320px;grid-template-rows:minmax(0,1fr);height:100%;min-height:0}
 #left{display:flex;flex-direction:column;min-width:0;min-height:0}
 .bar{display:flex;gap:8px;padding:8px;align-items:center}
 #stage{position:relative;flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center}
-#player,#player>*{width:100%;height:100%;border:0}
+#player,#player>*{width:100%;height:100%;border:0}#player video{object-fit:contain}
 #empty{position:absolute;padding:24px;text-align:center;color:var(--dim);max-width:420px}
 #tap{position:absolute;z-index:3;font-size:18px;padding:16px 22px}
 #count{position:absolute;z-index:4;font-size:96px;font-weight:700;pointer-events:none;text-shadow:0 0 20px #000}
@@ -35,10 +47,13 @@ input{font-size:16px;min-width:0;flex:1}
 #log .sys{color:var(--dim);font-size:13px}
 #reacts button{flex:1;padding:6px}
 @media (max-width:760px){
-  #app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
-  #stage{flex:none;aspect-ratio:16/9}
-  #side{border-left:0;border-top:1px solid var(--line)}
+  body{overflow:auto}#app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(230px,1fr);height:100dvh;min-height:560px}
+  #left{min-height:0}#stage{flex:none;aspect-ratio:16/9;max-height:48dvh}#side{border-left:0;border-top:1px solid var(--line);min-height:220px}
+  #loadForm{padding:7px}#loadForm input{min-width:0}#app .bar{gap:6px;flex-wrap:wrap}#app .bar button{padding:8px 9px;font-size:13px}
+  #syncbar{grid-template-columns:auto auto minmax(35px,1fr) auto;gap:5px;padding:7px}#clock{font-size:10px}
+  .cam{width:76px}#remoteCam{right:94px}#localCam{right:8px;bottom:8px}
 }
+@media (max-width:380px){#clock{display:none}#syncbar{grid-template-columns:auto auto 1fr auto}}
 @media (max-height:500px) and (orientation:landscape){
   #app{grid-template-columns:1fr 240px;grid-template-rows:minmax(0,1fr)}
   #stage{flex:1;aspect-ratio:auto}
@@ -69,13 +84,28 @@ input{font-size:16px;min-width:0;flex:1}
     <div id="note"></div>
     <div id="stage">
       <div id="player"></div>
-      <div id="empty">Paste a YouTube link or a direct video link (.mp4, .webm, .m3u8) above. Or both tap “My file” and pick the same movie.</div>
+      <div id="empty">Paste a YouTube link or a direct video link (.mp4, .webm, .m3u8). For a local video, both people choose the same file.</div>
       <button id="tap" class="main" hidden>▶ Tap to join the movie</button>
       <div id="count"></div>
+      <div id="camLayer">
+        <div class="cam" id="remoteCam" hidden><video id="remoteVideo" autoplay playsinline></video><span class="camname" id="remoteLabel">Her camera</span></div>
+        <div class="cam" id="localCam" hidden><video id="localVideo" autoplay muted playsinline></video><span class="camname" id="localLabel">Your camera</span></div>
+      </div>
+    </div>
+    <div id="syncbar">
+      <button id="syncPlay" title="Play or pause">▶</button>
+      <button id="back10" title="Back 10 seconds">−10s</button>
+      <input id="timeline" type="range" min="0" max="100" value="0" step="0.1" aria-label="Movie position" disabled>
+      <span id="clock">0:00 / 0:00</span>
+      <button id="forward10" title="Forward 10 seconds">+10s</button>
+    </div>
+    <div id="callbar">
+      <button id="cameraBtn">📷 Start camera + mic</button><button id="micBtn">🎙 Start camera + mic</button><button id="hideCams">Hide cameras</button>
+      <span id="callStatus" style="color:var(--dim);font-size:12px;align-self:center">Camera and mic are optional</span>
     </div>
   </div>
   <div id="side">
-    <div id="people">Connecting…</div>
+    <div id="sidehead"><div id="people">Connecting…</div><strong>Chat</strong></div>
     <div id="log"></div>
     <div class="bar" id="reacts"><button>❤️</button><button>😂</button><button>😮</button><button>😢</button><button>🍿</button></div>
     <form class="bar" id="chatForm"><input id="msg" placeholder="Say something" maxlength="500" autocomplete="off"><button>Send</button></form>
@@ -92,27 +122,29 @@ if (!/^[a-z0-9]{6,32}$/.test(roomId || '')) {
   history.replaceState(null, '', '?r=' + roomId);
 }
 
-let ws, myName;
+let ws, myName, isHost = false;
 let shared = { url: '', playing: false, time: 0, got: Date.now() };
 let player = null;      // {kind, play, pause, seek, time, paused, ready}
 let loadedUrl = null;
 let localFile = null;   // {url, name}
-let lastFix = 0, applyId = 0;
+let lastFix = 0, applyId = 0, duration = 0, draggingTimeline = false;
+let localStream = null, peer = null, remoteStream = null, callStarted = false, camsHidden = false;
 
 const expected = () => shared.time + (shared.playing ? (Date.now() - shared.got) / 1000 : 0);
 const send = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // Called when THIS person presses play/pause/seek in the player.
 function act(type, time) {
-  shared = { url: shared.url, playing: type === 'seek' ? shared.playing : type === 'play', time, got: Date.now() };
-  send({ type, time, url: shared.url });
+  if (!isHost) return;
+  shared = { url: shared.url, playing: type === 'seek' ? shared.playing : type === 'play', time: Math.max(0, time || 0), got: Date.now() };
+  send({ type, time: shared.time, url: shared.url }); updateSyncBar();
 }
 
 function log(name, text) {
   const d = document.createElement('div');
-  if (name) { const b = document.createElement('b'); b.textContent = name + ': '; d.append(b); }
+  if (name) { const meta=document.createElement('span'); meta.className='meta'; meta.textContent=name; d.append(meta); if(name===myName)d.classList.add('mine'); }
   else d.className = 'sys';
-  d.append(text);
+  d.append(document.createTextNode(text));
   $('log').append(d);
   $('log').scrollTop = $('log').scrollHeight;
 }
@@ -123,9 +155,12 @@ function connect() {
   ws.onclose = () => { $('people').textContent = 'Reconnecting…'; setTimeout(connect, 2000); };
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.type === 'welcome') { $('log').textContent = ''; m.chat.forEach(c => log(c.name, c.text)); apply(m.state); }
+    if (m.type === 'welcome') { isHost=!!m.isHost; updateRole(); $('log').textContent = ''; m.chat.forEach(c => log(c.name, c.text)); apply(m.state); }
+    else if (m.type === 'host') { isHost=m.name===myName; updateRole(); log(null, isHost ? 'You are now the host.' : `${m.name || 'The host'} is now hosting.`); }
+    else if (m.type === 'notice') log(null, m.text)
+    else if (m.type === 'signal') handleSignal(m.data);
     else if (m.type === 'state') apply(m.state);
-    else if (m.type === 'people') $('people').textContent = '● In the room: ' + m.names.join(', ');
+    else if (m.type === 'people') { $('people').textContent = '● ' + m.names.map(x => x.name + (x.host ? ' · host' : '')).join(' · '); if(m.names.length>1 && localStream && peer && peer.signalingState==='stable' && !peer.remoteDescription) { /* the other person can start the call from their side */ } }
     else if (m.type === 'chat') log(m.name, m.text);
     else if (m.type === 'react') float(m.emoji);
     else if (m.type === 'countdown') countdown();
@@ -162,7 +197,7 @@ const loadScript = src => scripts[src] ||= new Promise((ok, no) => {
 
 function makeVideo(src, isHls) {
   const v = document.createElement('video');
-  v.controls = true; v.playsInline = true; v.preload = 'auto';
+  v.controls = false; v.playsInline = true; v.preload = 'auto';
   $('player').append(v);
   let hls = null;
   const p = {
@@ -176,11 +211,11 @@ function makeVideo(src, isHls) {
     destroy: () => { p.ready = false; hls?.destroy(); v.removeAttribute('src'); v.load(); v.remove(); }
   };
   const mine = () => player === p && p.ready;
-  v.onloadedmetadata = () => { p.ready = true; sync(); };
+  v.onloadedmetadata = () => { p.ready = true; duration = Number.isFinite(v.duration) ? v.duration : 0; sync(); updateSyncBar(); };
   v.onended = () => { if (mine() && shared.playing) act('pause', v.currentTime); };
-  v.onplay = () => { if (mine() && !v.paused && !shared.playing) act('play', v.currentTime); };
-  v.onpause = () => { if (mine() && v.paused && shared.playing && !v.ended) act('pause', v.currentTime); };
-  v.onseeking = () => { if (mine() && Math.abs(v.currentTime - expected()) > 1.5) act('seek', v.currentTime); };
+  v.onplay = () => { if (mine() && isHost && !v.paused && !shared.playing) act('play', v.currentTime); };
+  v.onpause = () => { if (mine() && isHost && v.paused && shared.playing && !v.ended) act('pause', v.currentTime); };
+  v.onseeking = () => { if (mine() && isHost && Math.abs(v.currentTime - expected()) > 1.5) act('seek', v.currentTime); };
   v.onerror = () => { if (player === p) $('note').textContent = '⚠ This link would not play. It may not be a direct video file, the site may block it, or your device does not support the format.'; };
   if (isHls && !v.canPlayType('application/vnd.apple.mpegurl')) {
     loadScript('https://cdn.jsdelivr.net/npm/hls.js@1').then(() => {
@@ -220,6 +255,7 @@ function makeYouTube(id) {
       if (!shared.playing) yt.pauseVideo();
     },
     time: () => yt.getCurrentTime() || 0,
+    duration: () => yt.getDuration() || 0,
     paused: () => ![1, 3].includes(yt.getPlayerState()),
     busy: () => yt.getPlayerState() === 3,
     destroy: () => { p.ready = false; clearInterval(timer); yt?.destroy(); $('player').textContent = ''; }
@@ -228,15 +264,15 @@ function makeYouTube(id) {
     if (player !== p) return;
     yt = new YT.Player(holder, {
       videoId: id, width: '100%', height: '100%',
-      playerVars: { playsinline: 1, rel: 0 },
+      playerVars: { playsinline: 1, rel: 0, controls: 0, disablekb: 1 },
       events: {
         onReady: () => {
-          p.ready = true; sync();
+          p.ready = true; duration = yt.getDuration() || 0; sync(); updateSyncBar();
           timer = setInterval(() => {   // YouTube has no "seeked" event, so watch for jumps
             const t = p.time(), now = Date.now();
             if (last && started) {
               const moved = t - last.t, normal = yt.getPlayerState() === 1 ? (now - last.now) / 1000 : 0;
-              if (Math.abs(moved - normal) > 2 && Math.abs(t - expected()) > 2) act('seek', t);
+              if (isHost && Math.abs(moved - normal) > 2 && Math.abs(t - expected()) > 2) act('seek', t);
             }
             last = { t, now };
           }, 500);
@@ -244,8 +280,8 @@ function makeYouTube(id) {
         onStateChange: e => {
           if (player !== p) return;
           const echo = Date.now() < quiet;
-          if (e.data === 1) { started = true; $('tap').hidden = true; if (!echo && !shared.playing) act('play', p.time()); }
-          else if (e.data === 2 && started && !echo && shared.playing) { started = false; act('pause', p.time()); }
+          if (e.data === 1) { started = true; $('tap').hidden = true; if (!echo && isHost && !shared.playing) act('play', p.time()); }
+          else if (e.data === 2 && started && !echo && isHost && shared.playing) { started = false; act('pause', p.time()); }
         },
         onError: () => $('note').textContent = '⚠ YouTube will not let this video play outside youtube.com. Try another upload.'
       }
@@ -255,6 +291,7 @@ function makeYouTube(id) {
 }
 
 function build() {
+  duration = 0; updateSyncBar();
   player?.destroy?.();
   player = null;
   $('player').textContent = '';
@@ -293,7 +330,7 @@ function apply(state) {
 function sync(force) {
   if (!player || !player.ready) return;
   const t = expected();
-  if (force || Math.abs(player.time() - t) > (shared.playing ? 1.5 : 0.5)) player.seek(t);
+  if (force || Math.abs(player.time() - t) > (shared.playing ? 0.65 : 0.25)) player.seek(t);
   if (shared.playing) { if (player.paused()) player.play(); }
   else { $('tap').hidden = true; if (!player.paused()) player.pause(); }
 }
@@ -301,11 +338,12 @@ function sync(force) {
 // gently correct drift while playing
 setInterval(() => {
   if (!player?.ready || !shared.playing || player.paused() || player.busy()) return;
-  if (Math.abs(player.time() - expected()) > 2 && Date.now() - lastFix > 6000) {
+  if (Math.abs(player.time() - expected()) > 1 && Date.now() - lastFix > 1800) {
     lastFix = Date.now();
     player.seek(expected());
   }
-}, 2000);
+  updateSyncBar();
+}, 700);
 setInterval(() => send({ type: 'ping' }), 25000); // keeps free hosting awake while you watch
 
 function float(emoji) {
@@ -328,7 +366,7 @@ $('joinForm').onsubmit = e => {
   connect();
 };
 $('loadForm').onsubmit = e => {
-  e.preventDefault();
+  e.preventDefault(); if(!isHost)return;
   let url = $('url').value.trim();
   if (!url) return;
   if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
@@ -339,7 +377,7 @@ $('loadForm').onsubmit = e => {
   $('url').value = '';
 };
 $('fileBtn').onclick = () => $('file').click();
-$('file').onchange = () => {
+$('file').onchange = () => { if(!isHost){log(null,'Only the host can load a movie.');return;}
   const f = $('file').files[0];
   if (!f) return;
   if (localFile) URL.revokeObjectURL(localFile.url);
@@ -350,7 +388,15 @@ $('file').onchange = () => {
   $('file').value = '';
 };
 $('tap').onclick = () => { $('tap').hidden = true; sync(true); };
-$('resync').onclick = () => { loadedUrl = null; ws.close(); };
+function updateRole(){ $('loadForm').querySelector('button').disabled=!isHost; $('loadForm').querySelector('input').disabled=!isHost; $('syncPlay').disabled=!isHost; $('back10').disabled=!isHost; $('forward10').disabled=!isHost; $('timeline').disabled=!isHost || !duration; $('countBtn').hidden=!isHost || !shared.url; $('note').textContent=isHost?'You are the host. Use the timeline below the movie to play, pause or seek.':'The host controls the movie. You can chat and use camera/mic.'; }
+function fmt(t){if(!Number.isFinite(t))return '0:00';t=Math.max(0,Math.floor(t));return Math.floor(t/60)+':'+String(t%60).padStart(2,'0');}
+function updateSyncBar(){const t=player?.ready?player.time():expected();$('syncPlay').textContent=shared.playing?'Ⅱ':'▶';$('timeline').max=duration||100;$('timeline').value=draggingTimeline?$('timeline').value:Math.min(duration||100,t);$('clock').textContent=fmt(t)+' / '+(duration?fmt(duration):'LIVE');$('timeline').disabled=!isHost||!duration;}
+$('syncPlay').onclick=()=>{if(!isHost)return;act(shared.playing?'pause':'play',player?.ready?player.time():expected());};
+$('back10').onclick=()=>{if(isHost)act('seek',Math.max(0,(player?.ready?player.time():expected())-10));};
+$('forward10').onclick=()=>{if(isHost)act('seek',(player?.ready?player.time():expected())+10);};
+$('timeline').oninput=()=>{draggingTimeline=true;$('clock').textContent=fmt(Number($('timeline').value))+' / '+(duration?fmt(duration):'LIVE');};
+$('timeline').onchange=()=>{draggingTimeline=false;if(isHost)act('seek',Number($('timeline').value));};
+$('resync').onclick = () => { sync(true); log(null,'Sync requested. The host timeline remains in control.'); };
 $('countBtn').onclick = () => send({ type: 'countdown' });
 $('invite').onclick = async () => {
   try {
@@ -361,10 +407,26 @@ $('invite').onclick = async () => {
 $('chatForm').onsubmit = e => {
   e.preventDefault();
   if (ws?.readyState !== 1) return;
-  send({ type: 'chat', text: $('msg').value });
-  $('msg').value = '';
+  const text=$('msg').value.trim(); if(!text)return; send({ type: 'chat', text }); log(myName,text); $('msg').value = '';
 };
 $('reacts').onclick = e => { if (e.target.tagName === 'BUTTON') send({ type: 'react', emoji: e.target.textContent }); };
+
+// Optional two-person WebRTC call. Camera/mic are never requested until the user taps a control.
+async function startCall(){
+  if(!navigator.mediaDevices?.getUserMedia){$('callStatus').textContent='Camera access needs HTTPS or a supported browser.';return;}
+  try{localStream=await navigator.mediaDevices.getUserMedia({video:true,audio:true});$('localVideo').srcObject=localStream;$('localCam').hidden=false;$('cameraBtn').textContent='📷 Camera off';$('micBtn').textContent='🎙 Mic off';$('callStatus').textContent='Waiting for the other person…';
+    if(!peer){peer=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});remoteStream=new MediaStream();$('remoteVideo').srcObject=remoteStream;peer.ontrack=e=>{e.streams[0].getTracks().forEach(t=>remoteStream.addTrack(t));$('remoteCam').hidden=false;$('callStatus').textContent='Connected';};peer.onicecandidate=e=>{if(e.candidate)send({type:'signal',data:{candidate:e.candidate}})};peer.onconnectionstatechange=()=>{$('callStatus').textContent=peer.connectionState==='connected'?'Connected':peer.connectionState==='failed'?'Connection blocked on this network':'Calling…';};}
+    localStream.getTracks().forEach(t=>peer.addTrack(t,localStream));callStarted=true;const offer=await peer.createOffer();await peer.setLocalDescription(offer);send({type:'signal',data:{description:peer.localDescription}});
+  }catch(err){$('callStatus').textContent=err.name==='NotAllowedError'?'Camera/mic permission was blocked. Allow access in your browser.':'Could not start camera or microphone.';localStream?.getTracks().forEach(t=>t.stop());localStream=null;}
+}
+async function handleSignal(data){try{if(!peer){peer=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});remoteStream=new MediaStream();$('remoteVideo').srcObject=remoteStream;peer.ontrack=e=>{e.streams[0].getTracks().forEach(t=>remoteStream.addTrack(t));$('remoteCam').hidden=false;$('callStatus').textContent='Connected';};peer.onicecandidate=e=>{if(e.candidate)send({type:'signal',data:{candidate:e.candidate}})};peer.onconnectionstatechange=()=>{$('callStatus').textContent=peer.connectionState==='connected'?'Connected':peer.connectionState==='failed'?'Connection blocked on this network':'Calling…';};}
+  if(data.description){if(data.description.type==='offer' && peer.signalingState!=='stable'){if(isHost)return;await peer.setLocalDescription({type:'rollback'});}await peer.setRemoteDescription(data.description);if(data.description.type==='offer'){ if(localStream)localStream.getTracks().forEach(t=>{if(!peer.getSenders().some(s=>s.track===t))peer.addTrack(t,localStream)});const answer=await peer.createAnswer();await peer.setLocalDescription(answer);send({type:'signal',data:{description:peer.localDescription}});}}else if(data.candidate){try{await peer.addIceCandidate(data.candidate)}catch(e){setTimeout(()=>peer?.addIceCandidate(data.candidate).catch(()=>{}),500);}} }catch(e){$('callStatus').textContent='Call connection interrupted. Try toggling camera off and on.';}}
+$('cameraBtn').onclick=async()=>{if(!localStream){await startCall();return;}const t=localStream.getVideoTracks()[0];if(t){t.enabled=!t.enabled;$('cameraBtn').textContent=t.enabled?'📷 Camera off':'📷 Camera on';}};
+$('micBtn').onclick=async()=>{if(!localStream){await startCall();return;}const t=localStream.getAudioTracks()[0];if(t){t.enabled=!t.enabled;$('micBtn').textContent=t.enabled?'🎙 Mic off':'🎙 Mic on';}};
+$('hideCams').onclick=()=>{camsHidden=!camsHidden;$('localCam').hidden=camsHidden||!localStream;$('remoteCam').hidden=camsHidden||!remoteStream?.getTracks().length;$('hideCams').textContent=camsHidden?'Show cameras':'Hide cameras';};
+function dragCam(el){let active=null;el.addEventListener('pointerdown',e=>{active={x:e.clientX,y:e.clientY,left:el.offsetLeft,top:el.offsetTop};el.setPointerCapture(e.pointerId);});el.addEventListener('pointermove',e=>{if(!active)return;const r=$('stage').getBoundingClientRect();const x=Math.max(0,Math.min(r.width-el.offsetWidth,active.left+e.clientX-active.x));const y=Math.max(0,Math.min(r.height-el.offsetHeight,active.top+e.clientY-active.y));el.style.left=x+'px';el.style.top=y+'px';el.style.right='auto';el.style.bottom='auto';});el.addEventListener('pointerup',()=>active=null);el.addEventListener('pointercancel',()=>active=null);}
+dragCam($('localCam'));dragCam($('remoteCam'));
+
 </script>
 </body>
 </html>

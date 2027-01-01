@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Our Movie Room</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0e0b14;--panel:#1a1524;--line:#2e2640;--text:#f3eefa;--dim:#a99fbb;--pink:#ff6b9a}
+body{background:var(--bg);color:var(--text);font:15px/1.4 system-ui,sans-serif;height:100vh;height:100dvh;overflow:hidden}
+button,input{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:10px 12px}
+button{cursor:pointer;white-space:nowrap}
+button.main{background:var(--pink);border-color:var(--pink);color:#220812;font-weight:600}
+input{font-size:16px;min-width:0;flex:1}
+[hidden]{display:none!important}
+#join{position:fixed;inset:0;z-index:10;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px}
+#join form{display:flex;flex-direction:column;gap:12px;width:100%;max-width:320px;text-align:center}
+#join input{flex:none}
+#app{display:grid;grid-template-columns:1fr 320px;grid-template-rows:minmax(0,1fr);height:100%}
+#left{display:flex;flex-direction:column;min-width:0;min-height:0}
+.bar{display:flex;gap:8px;padding:8px;align-items:center}
+#stage{position:relative;flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center}
+#player,#player>*{width:100%;height:100%;border:0}
+#empty{position:absolute;padding:24px;text-align:center;color:var(--dim);max-width:420px}
+#tap{position:absolute;z-index:3;font-size:18px;padding:16px 22px}
+#count{position:absolute;z-index:4;font-size:96px;font-weight:700;pointer-events:none;text-shadow:0 0 20px #000}
+.float{position:absolute;z-index:4;bottom:10%;font-size:40px;pointer-events:none;animation:up 2.5s ease-out forwards}
+@keyframes up{to{transform:translateY(-250px);opacity:0}}
+#note{color:var(--dim);font-size:13px;padding:0 10px 6px}
+#note:empty{display:none}
+#side{display:flex;flex-direction:column;min-height:0;background:var(--panel);border-left:1px solid var(--line)}
+#people{padding:10px;border-bottom:1px solid var(--line);color:var(--dim);font-size:13px}
+#log{flex:1;overflow-y:auto;padding:10px;min-height:0;overflow-wrap:anywhere}
+#log b{color:var(--pink)}
+#log .sys{color:var(--dim);font-size:13px}
+#reacts button{flex:1;padding:6px}
+@media (max-width:760px){
+  #app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  #stage{flex:none;aspect-ratio:16/9}
+  #side{border-left:0;border-top:1px solid var(--line)}
+}
+@media (max-height:500px) and (orientation:landscape){
+  #app{grid-template-columns:1fr 240px;grid-template-rows:minmax(0,1fr)}
+  #stage{flex:1;aspect-ratio:auto}
+  #reacts{display:none}
+}
+</style>
+</head>
+<body>
+<div id="join"><form id="joinForm">
+  <h1>🍿 Our Movie Room</h1>
+  <input id="name" placeholder="Your name" maxlength="24" required autocomplete="off">
+  <button class="main">Enter the room</button>
+</form></div>
+
+<div id="app">
+  <div id="left">
+    <form class="bar" id="loadForm">
+      <input id="url" placeholder="Paste a video link" autocomplete="off">
+      <button class="main">Play</button>
+    </form>
+    <div class="bar">
+      <button id="invite">🔗 Invite</button>
+      <button id="fileBtn">📁 My file</button>
+      <button id="resync">🔄 Sync</button>
+      <button id="countBtn" hidden>⏱ 3-2-1</button>
+      <input type="file" id="file" accept="video/*,.mkv" hidden>
+    </div>
+    <div id="note"></div>
+    <div id="stage">
+      <div id="player"></div>
+      <div id="empty">Paste a YouTube link or a direct video link (.mp4, .webm, .m3u8) above. Or both tap “My file” and pick the same movie.</div>
+      <button id="tap" class="main" hidden>▶ Tap to join the movie</button>
+      <div id="count"></div>
+    </div>
+  </div>
+  <div id="side">
+    <div id="people">Connecting…</div>
+    <div id="log"></div>
+    <div class="bar" id="reacts"><button>❤️</button><button>😂</button><button>😮</button><button>😢</button><button>🍿</button></div>
+    <form class="bar" id="chatForm"><input id="msg" placeholder="Say something" maxlength="500" autocomplete="off"><button>Send</button></form>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = { get(k){try{return localStorage.getItem(k)}catch{return null}}, set(k,v){try{localStorage.setItem(k,v)}catch{}} };
+
+let roomId = new URLSearchParams(location.search).get('r');
+if (!/^[a-z0-9]{6,32}$/.test(roomId || '')) {
+  roomId = Array.from(crypto.getRandomValues(new Uint8Array(10)), n => (n % 36).toString(36)).join('');
+  history.replaceState(null, '', '?r=' + roomId);
+}
+
+let ws, myName;
+let shared = { url: '', playing: false, time: 0, got: Date.now() };
+let player = null;      // {kind, play, pause, seek, time, paused, ready}
+let loadedUrl = null;
+let localFile = null;   // {url, name}
+let lastFix = 0, applyId = 0;
+
+const expected = () => shared.time + (shared.playing ? (Date.now() - shared.got) / 1000 : 0);
+const send = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
+
+// Called when THIS person presses play/pause/seek in the player.
+function act(type, time) {
+  shared = { url: shared.url, playing: type === 'seek' ? shared.playing : type === 'play', time, got: Date.now() };
+  send({ type, time, url: shared.url });
+}
+
+function log(name, text) {
+  const d = document.createElement('div');
+  if (name) { const b = document.createElement('b'); b.textContent = name + ': '; d.append(b); }
+  else d.className = 'sys';
+  d.append(text);
+  $('log').append(d);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => send({ type: 'join', room: roomId, name: myName });
+  ws.onclose = () => { $('people').textContent = 'Reconnecting…'; setTimeout(connect, 2000); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'welcome') { $('log').textContent = ''; m.chat.forEach(c => log(c.name, c.text)); apply(m.state); }
+    else if (m.type === 'state') apply(m.state);
+    else if (m.type === 'people') $('people').textContent = '● In the room: ' + m.names.join(', ');
+    else if (m.type === 'chat') log(m.name, m.text);
+    else if (m.type === 'react') float(m.emoji);
+    else if (m.type === 'countdown') countdown();
+  };
+}
+
+function parse(url) {
+  if (url.startsWith('local:')) return { kind: 'local', name: url.slice(6) };
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  const host = u.hostname.replace(/^www\.|^m\./, '');
+  let id = null;
+  if (host === 'youtu.be') id = u.pathname.slice(1);
+  else if (host === 'youtube.com' || host === 'youtube-nocookie.com')
+    id = u.searchParams.get('v') || (u.pathname.match(/^\/(?:embed|shorts|live)\/([\w-]+)/) || [])[1];
+  if (id) return { kind: 'youtube', id };
+  if (/\.(mp4|webm|ogv|ogg|mov|m4v|mkv)$/i.test(u.pathname)) return { kind: 'video', src: url };
+  if (/\.m3u8$/i.test(u.pathname)) return { kind: 'hls', src: url };
+  if (host === 'dropbox.com') { u.searchParams.delete('dl'); u.searchParams.set('raw', '1'); return { kind: 'video', src: u.href }; }
+  let m;
+  if (host === 'drive.google.com' && (m = u.pathname.match(/\/file\/d\/([^/]+)/))) return { kind: 'embed', src: `https://drive.google.com/file/d/${m[1]}/preview` };
+  if (host === 'vimeo.com' && (m = u.pathname.match(/^\/(\d+)/))) return { kind: 'embed', src: `https://player.vimeo.com/video/${m[1]}` };
+  if (host === 'dailymotion.com' && (m = u.pathname.match(/^\/video\/(\w+)/))) return { kind: 'embed', src: `https://www.dailymotion.com/embed/video/${m[1]}` };
+  if (host === 'archive.org' && (m = u.pathname.match(/^\/details\/([^/]+)/))) return { kind: 'embed', src: `https://archive.org/embed/${m[1]}` };
+  return { kind: 'embed', src: url };
+}
+
+const scripts = {};
+const loadScript = src => scripts[src] ||= new Promise((ok, no) => {
+  const s = document.createElement('script');
+  s.src = src; s.onload = ok; s.onerror = () => { delete scripts[src]; no(); };
+  document.head.append(s);
+});
+
+function makeVideo(src, isHls) {
+  const v = document.createElement('video');
+  v.controls = true; v.playsInline = true; v.preload = 'auto';
+  $('player').append(v);
+  let hls = null;
+  const p = {
+    ready: false,
+    play: () => v.play().then(() => $('tap').hidden = true).catch(e => { if (e.name === 'NotAllowedError') $('tap').hidden = false; }),
+    pause: () => v.pause(),
+    seek: t => v.currentTime = t,
+    time: () => v.currentTime,
+    paused: () => v.paused,
+    busy: () => v.seeking || v.readyState < 3,
+    destroy: () => { p.ready = false; hls?.destroy(); v.removeAttribute('src'); v.load(); v.remove(); }
+  };
+  const mine = () => player === p && p.ready;
+  v.onloadedmetadata = () => { p.ready = true; sync(); };
+  v.onended = () => { if (mine() && shared.playing) act('pause', v.currentTime); };
+  v.onplay = () => { if (mine() && !v.paused && !shared.playing) act('play', v.currentTime); };
+  v.onpause = () => { if (mine() && v.paused && shared.playing && !v.ended) act('pause', v.currentTime); };
+  v.onseeking = () => { if (mine() && Math.abs(v.currentTime - expected()) > 1.5) act('seek', v.currentTime); };
+  v.onerror = () => { if (player === p) $('note').textContent = '⚠ This link would not play. It may not be a direct video file, the site may block it, or your device does not support the format.'; };
+  if (isHls && !v.canPlayType('application/vnd.apple.mpegurl')) {
+    loadScript('https://cdn.jsdelivr.net/npm/hls.js@1').then(() => {
+      if (player !== p) return;
+      hls = new Hls(); hls.loadSource(src); hls.attachMedia(v);
+      hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) v.onerror(); });
+    }).catch(() => v.onerror());
+  } else v.src = src;
+  return p;
+}
+
+let ytApi;
+function youtubeApi() {
+  return ytApi ||= new Promise((ok, no) => {
+    window.onYouTubeIframeAPIReady = ok;
+    loadScript('https://www.youtube.com/iframe_api').catch(() => { ytApi = null; no(); });
+  });
+}
+
+function makeYouTube(id) {
+  const holder = document.createElement('div');
+  $('player').append(holder);
+  let yt = null, started = false, last = null, timer = null, quiet = 0;
+  const hush = () => quiet = Date.now() + 800; // ignore echoes of our own commands
+  const p = {
+    ready: false,
+    play: () => {
+      hush(); yt.playVideo();
+      setTimeout(() => { if (player === p && shared.playing && ![1, 3].includes(yt.getPlayerState())) $('tap').hidden = false; }, 2000);
+    },
+    pause: () => { hush(); yt.pauseVideo(); },
+    seek: t => {
+      hush(); last = null;
+      // seekTo on a not-yet-started video would start playing it, so cue instead
+      if (!shared.playing && [-1, 5].includes(yt.getPlayerState())) return yt.cueVideoById({ videoId: id, startSeconds: t });
+      yt.seekTo(t, true);
+      if (!shared.playing) yt.pauseVideo();
+    },
+    time: () => yt.getCurrentTime() || 0,
+    paused: () => ![1, 3].includes(yt.getPlayerState()),
+    busy: () => yt.getPlayerState() === 3,
+    destroy: () => { p.ready = false; clearInterval(timer); yt?.destroy(); $('player').textContent = ''; }
+  };
+  youtubeApi().then(() => {
+    if (player !== p) return;
+    yt = new YT.Player(holder, {
+      videoId: id, width: '100%', height: '100%',
+      playerVars: { playsinline: 1, rel: 0 },
+      events: {
+        onReady: () => {
+          p.ready = true; sync();
+          timer = setInterval(() => {   // YouTube has no "seeked" event, so watch for jumps
+            const t = p.time(), now = Date.now();
+            if (last && started) {
+              const moved = t - last.t, normal = yt.getPlayerState() === 1 ? (now - last.now) / 1000 : 0;
+              if (Math.abs(moved - normal) > 2 && Math.abs(t - expected()) > 2) act('seek', t);
+            }
+            last = { t, now };
+          }, 500);
+        },
+        onStateChange: e => {
+          if (player !== p) return;
+          const echo = Date.now() < quiet;
+          if (e.data === 1) { started = true; $('tap').hidden = true; if (!echo && !shared.playing) act('play', p.time()); }
+          else if (e.data === 2 && started && !echo && shared.playing) { started = false; act('pause', p.time()); }
+        },
+        onError: () => $('note').textContent = '⚠ YouTube will not let this video play outside youtube.com. Try another upload.'
+      }
+    });
+  }).catch(() => $('note').textContent = '⚠ Could not load YouTube. Check your connection.');
+  return p;
+}
+
+function build() {
+  player?.destroy?.();
+  player = null;
+  $('player').textContent = '';
+  $('note').textContent = '';
+  $('tap').hidden = true;
+  $('countBtn').hidden = true;
+  loadedUrl = shared.url;
+  const s = shared.url && parse(shared.url);
+  $('empty').hidden = !!s;
+  if (!s) return;
+  if (s.kind === 'youtube') player = makeYouTube(s.id);
+  else if (s.kind === 'video' || s.kind === 'hls') player = makeVideo(s.src, s.kind === 'hls');
+  else if (s.kind === 'local') {
+    if (localFile && localFile.name === s.name) player = makeVideo(localFile.url, false);
+    else { $('empty').hidden = false; $('note').textContent = `📁 Tap “My file” and choose your copy of: ${s.name}`; }
+  } else {
+    if (new URL(s.src).origin === location.origin) return;
+    const f = document.createElement('iframe');
+    f.sandbox = 'allow-scripts allow-same-origin allow-forms allow-presentation'; // no pop-ups or redirects
+    f.allow = 'autoplay; fullscreen; encrypted-media; picture-in-picture';
+    f.allowFullscreen = true;
+    f.src = s.src;
+    $('player').append(f);
+    $('countBtn').hidden = false;
+    $('note').textContent = 'Web page mode: auto-sync is not possible here. Tap 3-2-1 and press play together. Blank screen means the site blocks embedding.';
+  }
+}
+
+function apply(state) {
+  shared = { ...state, got: Date.now() };
+  applyId++;
+  if (state.url !== loadedUrl) build();
+  sync();
+}
+
+function sync(force) {
+  if (!player || !player.ready) return;
+  const t = expected();
+  if (force || Math.abs(player.time() - t) > (shared.playing ? 1.5 : 0.5)) player.seek(t);
+  if (shared.playing) { if (player.paused()) player.play(); }
+  else { $('tap').hidden = true; if (!player.paused()) player.pause(); }
+}
+
+// gently correct drift while playing
+setInterval(() => {
+  if (!player?.ready || !shared.playing || player.paused() || player.busy()) return;
+  if (Math.abs(player.time() - expected()) > 2 && Date.now() - lastFix > 6000) {
+    lastFix = Date.now();
+    player.seek(expected());
+  }
+}, 2000);
+setInterval(() => send({ type: 'ping' }), 25000); // keeps free hosting awake while you watch
+
+function float(emoji) {
+  const s = document.createElement('span');
+  s.className = 'float'; s.textContent = emoji; s.style.left = 10 + Math.random() * 80 + '%';
+  $('stage').append(s);
+  setTimeout(() => s.remove(), 2500);
+}
+async function countdown() {
+  for (const n of ['3', '2', '1', '▶']) { $('count').textContent = n; await new Promise(r => setTimeout(r, 1000)); }
+  $('count').textContent = '';
+}
+
+$('name').value = store.get('name') || '';
+$('joinForm').onsubmit = e => {
+  e.preventDefault();
+  myName = $('name').value.trim() || 'Guest';
+  store.set('name', myName);
+  $('join').hidden = true;
+  connect();
+};
+$('loadForm').onsubmit = e => {
+  e.preventDefault();
+  let url = $('url').value.trim();
+  if (!url) return;
+  if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+  if (!parse(url)) return void ($('note').textContent = '⚠ That does not look like a link.');
+  if (location.protocol === 'https:' && url.startsWith('http://')) url = url.replace('http://', 'https://');
+  if (ws?.readyState !== 1) return void ($('note').textContent = 'Still connecting, try again in a moment.');
+  send({ type: 'load', url });
+  $('url').value = '';
+};
+$('fileBtn').onclick = () => $('file').click();
+$('file').onchange = () => {
+  const f = $('file').files[0];
+  if (!f) return;
+  if (localFile) URL.revokeObjectURL(localFile.url);
+  localFile = { url: URL.createObjectURL(f), name: f.name };
+  // If the room already has a movie from a file, use my copy even if the name differs slightly.
+  if (shared.url.startsWith('local:') && !player) { localFile.name = shared.url.slice(6); loadedUrl = null; apply({ ...shared, time: expected() }); }
+  else send({ type: 'load', url: 'local:' + f.name });
+  $('file').value = '';
+};
+$('tap').onclick = () => { $('tap').hidden = true; sync(true); };
+$('resync').onclick = () => { loadedUrl = null; ws.close(); };
+$('countBtn').onclick = () => send({ type: 'countdown' });
+$('invite').onclick = async () => {
+  try {
+    if (navigator.share && matchMedia('(pointer:coarse)').matches) await navigator.share({ title: 'Movie night 🍿', url: location.href });
+    else { await navigator.clipboard.writeText(location.href); log(null, 'Invite link copied. Send it to her.'); }
+  } catch (e) { if (e.name !== 'AbortError') log(null, 'Copy this link: ' + location.href); }
+};
+$('chatForm').onsubmit = e => {
+  e.preventDefault();
+  if (ws?.readyState !== 1) return;
+  send({ type: 'chat', text: $('msg').value });
+  $('msg').value = '';
+};
+$('reacts').onclick = e => { if (e.target.tagName === 'BUTTON') send({ type: 'react', emoji: e.target.textContent }); };
+</script>
+</body>
+</html>

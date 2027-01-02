@@ -5,6 +5,7 @@ import { createSettings } from './settings.js';
 import { richText, el } from './text.js';
 import { createCall } from './call.js';
 import { createBubbles } from './bubbles.js';
+import { recordNight, initNights } from './nights.js';
 
 const $ = id => document.getElementById(id);
 const store = (area) => ({
@@ -237,6 +238,13 @@ let tickHoldUntil = 0;     // after someone else's command, do not report an old
 const savedVolume = Number(local.get('showroom.volume') ?? 1);
 const sound = { volume: Number.isFinite(savedVolume) ? savedVolume : 1, muted: false };
 
+// A stub is earned when a movie is actually playing and someone else is here.
+function keepStub() {
+  const withNames = app.people.filter(p => p.id !== clientId).map(p => p.name);
+  if (!app.shared.playing || !withNames.length) return;
+  recordNight({ room: app.roomId, title: app.shared.meta?.title, withNames });
+}
+
 function applyState(state, action, by) {
   if (state.rev < app.shared.rev) return;
   const previous = app.shared;
@@ -250,6 +258,7 @@ function applyState(state, action, by) {
     const jumped = action === 'seek' || previous.playing !== state.playing || action === 'reassert';
     sync(jumped);
   }
+  keepStub();
   render();
 }
 
@@ -862,7 +871,7 @@ function showLobby({ error = '', keepRoom = false } = {}) {
   const invited = linkRoom();
   $('room').hidden = true;
   $('lobby').hidden = false;
-  $('lobbyTitle').textContent = invited ? 'You’re invited to watch together' : 'Watch a film together, wherever you each are';
+  $('lobbyTitle').textContent = invited ? 'You’re invited to watch together' : 'Movie night, wherever you are';
   $('lobbyText').textContent = invited
     ? `Room ${invited.toUpperCase()}. Add your name and join. Camera and microphone stay off until you turn them on.`
     : 'Open a private room, send the link, and press play once. Everyone stays on the same second. No accounts.';
@@ -1258,4 +1267,5 @@ for (const button of document.querySelectorAll('[data-guide]')) button.onclick =
 paintIcons();
 renderSound();
 $('nameInput').value = local.get('showroom.name') || '';
+initNights();
 showLobby();

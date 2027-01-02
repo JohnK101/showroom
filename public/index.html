@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#0f1115">
+<meta name="theme-color" content="#1a1028">
 <meta name="application-name" content="Showroom">
 <title>Showroom</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -18,8 +18,7 @@
 <main id="lobby" hidden>
   <div class="lobby-intro">
     <p class="wordmark"><img src="/favicon.svg" alt="" width="28" height="28">Showroom</p>
-    <h1 id="lobbyTitle">Watch a film together, wherever you each are</h1>
-    <div class="syncline" aria-hidden="true"><i></i><span>You</span><span>Them</span></div>
+    <h1 id="lobbyTitle">Movie night, wherever you are</h1>
     <p id="lobbyText">Open a private room, send the link, and press play once. Everyone stays on the same second. No accounts.</p>
     <p class="services">YouTube, Vimeo, SoundCloud, Twitch, radio streams and your own video files.</p>
     <button class="btn quiet guide-link" type="button" data-guide><span data-icon="help"></span><span>How to use Showroom</span></button>
@@ -44,6 +43,19 @@
       <ul id="recentList"></ul>
     </div>
   </div>
+  <section class="nights" aria-label="Your movie nights">
+    <div>
+      <h2>Next movie night</h2>
+      <p id="nextCount"></p>
+      <p id="nextWhen"></p>
+      <input id="nextInput" type="datetime-local" aria-label="Date and time of the next movie night">
+      <button id="nextCalendar" class="btn compact" type="button" hidden>Add to calendar</button>
+    </div>
+    <div id="stubsBlock" hidden>
+      <h2 id="stubCount"></h2>
+      <ul id="stubList"></ul>
+    </div>
+  </section>
 </main>
 
 <!-- The room -->
@@ -320,6 +332,8 @@
       <li>Press the re-sync button (two arrows).</li>
       <li>Some videos cannot play outside their own site. Try another link.</li>
     </ul>
+    <h3>Your nights</h3>
+    <p>When you watch with someone, a ticket stub is saved on your device and shown on the start page. Set your next movie night there, then send them the calendar file so you both get a reminder.</p>
     <h3>Put it on your home screen</h3>
     <p>On iPhone, open the share menu in Safari and choose <b>Add to Home Screen</b>. On Android, open the Chrome menu and choose <b>Add to Home screen</b>.</p>
     <h3>Keyboard shortcuts</h3>

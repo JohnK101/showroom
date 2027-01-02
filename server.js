@@ -8,13 +8,15 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
+const extras = require('./lib/extras');
+const { createActions } = require('./lib/actions');
 
 const env = process.env;
 const number = (value, fallback) => (Number.isFinite(Number(value)) && value !== undefined && value !== '' ? Number(value) : fallback);
 
 const CONFIG = {
   port: number(env.PORT, 3000),
-  maxPeople: number(env.MAX_PARTICIPANTS, 6),
+  maxPeople: number(env.MAX_PARTICIPANTS, 10),
   maxRooms: number(env.MAX_ROOMS, 500),
   emptyRoomTtl: number(env.EMPTY_ROOM_TTL_MS, 6 * 60 * 60 * 1000),
   hostGrace: number(env.HOST_GRACE_MS, 30 * 1000),
@@ -53,16 +55,22 @@ const FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
+  ['/showroom-sync.zip', ['showroom-sync.zip', 'application/zip']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
   ['/js/app.js', ['js/app.js', 'text/javascript; charset=utf-8']],
   ['/js/player.js', ['js/player.js', 'text/javascript; charset=utf-8']],
   ['/js/call.js', ['js/call.js', 'text/javascript; charset=utf-8']],
   ['/js/bubbles.js', ['js/bubbles.js', 'text/javascript; charset=utf-8']],
   ['/js/icons.js', ['js/icons.js', 'text/javascript; charset=utf-8']],
+  ['/js/library.js', ['js/library.js', 'text/javascript; charset=utf-8']],
+  ['/js/settings.js', ['js/settings.js', 'text/javascript; charset=utf-8']],
+  ['/js/text.js', ['js/text.js', 'text/javascript; charset=utf-8']],
+  ['/font.woff2', ['font.woff2', 'font/woff2']],
 ]);
 
 function handleRequest(req, res) {
-  const pathname = String(req.url).split('?')[0];
+  const [pathname, query = ''] = String(req.url).split('?');
+  if (req.method === 'POST' && pathname === '/upload') return extras.upload(req, res, rooms, new URLSearchParams(query));
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { Allow: 'GET, HEAD' });
     return res.end();
@@ -71,6 +79,8 @@ function handleRequest(req, res) {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     return res.end('ok');
   }
+  if (pathname.startsWith('/media/')) return extras.serveMedia(req, res, pathname);
+  if (pathname === '/api/search') return extras.search(res, rooms, new URLSearchParams(query));
   const entry = FILES.get(pathname);
   if (!entry) {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -101,6 +111,8 @@ function createRoom(id) {
   const room = {
     id,
     members: new Map(), // clientId -> socket
+    syncKeys: new Map(), // clientId -> key that lets the browser extension act for them
+    companions: new Set(), // extension sockets; not people
     ownerKey: null,     // lets the room's creator take the controls back
     hostId: null,
     media: { url: '', meta: null },
@@ -114,6 +126,9 @@ function createRoom(id) {
     joinSeq: 0,
     emptyTimer: null,
     hostTimer: null,
+    mediaId: 0,
+    autostart: false,
+    ...extras.defaults(),
   };
   rooms.set(id, room);
   return room;
@@ -127,6 +142,8 @@ const snapshot = room => {
   return {
     url: room.media.url,
     meta: room.media.meta,
+    mediaId: room.mediaId,
+    autostart: room.autostart,
     playing: room.playing,
     stalled: room.stalled,
     time: position(room, now),
@@ -145,15 +162,19 @@ const people = room => [...room.members.values()].map(ws => ({
   id: ws.clientId,
   name: ws.name,
   host: ws.clientId === room.hostId,
+  role: ws.owner || ws.clientId === room.hostId ? 'owner' : room.mods.has(ws.userKey) ? 'moderator' : 'member',
   session: ws.session,
   mic: ws.mic,
   cam: ws.cam,
+  screen: ws.screen && ws.clientId === room.hostId,
 }));
 const publishPeople = room => broadcast(room, { type: 'people', people: people(room) });
 
-function publishState(room, action) {
+function publishState(room, action, sender) {
   room.rev += 1;
-  broadcast(room, { type: 'state', state: snapshot(room), action });
+  const message = { type: 'state', state: snapshot(room), action, by: sender?.clientId };
+  broadcast(room, message);
+  for (const ws of room.companions) send(ws, { ...message, own: ws === sender, isHost: ws.clientId === room.hostId });
 }
 
 function addChat(room, entry) {
@@ -176,6 +197,7 @@ function setHost(room, id) {
   clearTimeout(room.hostTimer);
   room.hostTimer = null;
   room.hostId = id;
+  for (const c of room.companions) send(c, { type: 'host', isHost: c.clientId === id });
   const ws = id && room.members.get(id);
   if (!ws) return;
   send(ws, { type: 'host', you: true });
@@ -201,6 +223,10 @@ function leaveRoom(ws, deliberate) {
   ws.room = null;
   if (room.members.get(ws.clientId) !== ws) return; // already replaced by a reconnect
   room.members.delete(ws.clientId);
+  if (deliberate) {
+    room.syncKeys.delete(ws.clientId);
+    for (const c of room.companions) if (c.clientId === ws.clientId) c.close(4001, 'left');
+  }
 
   if (room.hostId === ws.clientId) {
     // Freeze the movie so nobody runs ahead of a host who has vanished.
@@ -220,9 +246,20 @@ function leaveRoom(ws, deliberate) {
     setPaused(room);
     clearTimeout(room.hostTimer);
     room.hostTimer = null;
-    room.emptyTimer = setTimeout(() => rooms.delete(room.id), CONFIG.emptyRoomTtl);
-    room.emptyTimer.unref?.();
+    expireRoom(room);
   }
+}
+
+// Saved rooms stay; temporary ones and their uploads go after a while.
+function expireRoom(room) {
+  clearTimeout(room.emptyTimer);
+  if (room.saved) return;
+  room.emptyTimer = setTimeout(() => {
+    for (const c of room.companions) c.close(4001, 'closed');
+    rooms.delete(room.id);
+    extras.removeUploads(room.id);
+  }, CONFIG.emptyRoomTtl);
+  room.emptyTimer.unref?.();
 }
 
 function join(ws, message) {
@@ -243,13 +280,20 @@ function join(ws, message) {
   if (!previous && room.members.size >= CONFIG.maxPeople) {
     return send(ws, { type: 'error', code: 'room-full', text: `This room is full (${CONFIG.maxPeople} people).` });
   }
+  // One key per browser, never sent to others: moderators and bans follow it.
+  const userKey = KEY.test(String(message.userKey || '')) ? String(message.userKey) : clientId;
+  if (room.bans.has(userKey) && message.ownerKey !== room.ownerKey) {
+    return send(ws, { type: 'error', code: 'banned', text: 'You have been banned from this room.' });
+  }
   clearTimeout(room.emptyTimer);
 
+  ws.userKey = userKey;
   ws.clientId = clientId;
   ws.name = String(message.name || '').replace(/\s+/g, ' ').trim().slice(0, 24) || 'Guest';
   ws.session = ++room.joinSeq;
   ws.mic = false;
   ws.cam = false;
+  ws.screen = false;
   ws.room = room;
   if (previous) {
     previous.room = null;
@@ -264,8 +308,10 @@ function join(ws, message) {
     room.ownerKey = ownerKey || crypto.randomBytes(18).toString('base64url');
     issuedKey = room.ownerKey;
     room.hostId = clientId;
+    ws.owner = true;
   } else if (ownerKey === room.ownerKey) {
     issuedKey = room.ownerKey;
+    ws.owner = true;
     if (room.hostId !== clientId) setHost(room, clientId);
   }
   if (!room.hostId || (!room.members.has(room.hostId) && !room.hostTimer)) {
@@ -275,8 +321,10 @@ function join(ws, message) {
   }
   if (room.hostId === clientId) { clearTimeout(room.hostTimer); room.hostTimer = null; }
 
+  if (!room.syncKeys.has(clientId)) room.syncKeys.set(clientId, crypto.randomBytes(18).toString('base64url'));
   send(ws, {
     type: 'welcome',
+    syncKey: room.syncKeys.get(clientId),
     you: clientId,
     isHost: room.hostId === clientId,
     ownerKey: issuedKey,
@@ -286,9 +334,41 @@ function join(ws, message) {
     iceServers: iceServers(),
     serverTime: Date.now(),
     maxPeople: CONFIG.maxPeople,
+    room: extras.roomInfo(room),
+    library: extras.library(room, ws),
+    uploadLimit: extras.LIMITS.upload,
   });
   publishPeople(room);
   if (!previous && room.members.size > 1) notice(room, `${ws.name} joined`);
+}
+
+// The browser extension connects beside a person, using that person's key.
+function companion(ws, message) {
+  if (ws.room) return;
+  const room = rooms.get(String(message.room || ''));
+  const owner = room && [...room.syncKeys].find(([, key]) => key === message.key);
+  if (!owner) {
+    send(ws, { type: 'error', text: 'That sync key is not valid any more. Copy a new one from Showroom.' });
+    return ws.close(4001, 'bad key');
+  }
+  ws.room = room;
+  ws.clientId = owner[0];
+  ws.companion = true;
+  ws.name = room.members.get(ws.clientId)?.name || 'Host';
+  room.companions.add(ws);
+  send(ws, { type: 'welcome', state: snapshot(room), isHost: room.hostId === ws.clientId, serverTime: Date.now() });
+}
+
+function leaveCompanion(ws) {
+  const room = ws.room;
+  ws.room = null;
+  room.companions.delete(ws);
+  // If the host's synced tab vanishes mid-film, hold everyone where they are.
+  if (ws.clientId === room.hostId && room.playing && room.media.url.startsWith('sync:')
+      && ![...room.companions].some(c => c.clientId === ws.clientId)) {
+    setPaused(room);
+    publishState(room, 'pause');
+  }
 }
 
 /* ---------- Playback commands (host only) ---------- */
@@ -298,11 +378,15 @@ function mediaMeta(meta) {
   const clean = {};
   if (Number.isFinite(meta.size) && meta.size > 0) clean.size = meta.size;
   if (Number.isFinite(meta.duration) && meta.duration > 0) clean.duration = meta.duration;
+  if (typeof meta.title === 'string' && meta.title.trim()) clean.title = meta.title.trim().slice(0, 120);
   return Object.keys(clean).length ? clean : null;
 }
 
 function hostCommand(room, ws, message) {
-  if (ws.clientId !== room.hostId) {
+  // The extension stays tied to the host; people follow the room's player permission.
+  const allowed = ws.companion ? ws.clientId === room.hostId
+    : message.type === 'tick' ? ws.clientId === room.hostId : extras.can(room, ws, 'player');
+  if (!allowed) {
     send(ws, { type: 'denied', text: 'Only the host controls the movie.' });
     send(ws, { type: 'state', state: snapshot(room), action: 'reassert' });
     return;
@@ -310,16 +394,11 @@ function hostCommand(room, ws, message) {
 
   if (message.type === 'load') {
     const url = String(message.url || '').slice(0, 4000);
-    if (!/^(https?:\/\/|local:)./i.test(url)) return;
-    room.media = { url, meta: mediaMeta(message.meta) };
-    room.playing = false;
-    room.stalled = false;
-    room.time = 0;
-    room.at = Date.now();
-    publishState(room, 'load');
-    notice(room, url.startsWith('local:')
-      ? `${ws.name} chose a local file: ${url.slice(6)}`
-      : `${ws.name} changed the movie`);
+    if (!/^(https?:\/\/|local:|sync:)./i.test(url)) return;
+    actions.setMedia(room, url, mediaMeta(message.meta), { by: ws.name, sender: ws });
+    notice(room, url.startsWith('local:') ? `${ws.name} chose a local file: ${url.slice(6)}`
+      : url.startsWith('sync:') ? `${ws.name} synced a movie from another tab`
+        : `${ws.name} changed the movie`);
     return;
   }
 
@@ -333,14 +412,15 @@ function hostCommand(room, ws, message) {
 
   if (message.type === 'tick') {
     // Periodic report from the host's real player. Only tell the room if something changed.
-    if (!room.playing) return;
+    // A report measured before a newer command must not undo it.
+    if (!room.playing || (message.rev !== undefined && message.rev < room.commandRev)) return;
     const stalled = message.stalled === true;
     const drift = Math.abs(position(room, at) - time);
     if (stalled === room.stalled && drift < 0.4) return;
     room.stalled = stalled;
     room.time = time;
     room.at = at;
-    publishState(room, 'tick');
+    publishState(room, 'tick', ws);
     return;
   }
 
@@ -349,10 +429,14 @@ function hostCommand(room, ws, message) {
   room.stalled = false;
   room.time = time;
   room.at = at;
-  publishState(room, message.type);
+  room.autostart = false;
+  publishState(room, message.type, ws);
+  room.commandRev = room.rev;
 }
 
 /* ---------- WebSocket ---------- */
+
+server.requestTimeout = 30 * 60 * 1000; // large uploads on slow connections
 
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 wss.on('error', () => {});
@@ -374,7 +458,10 @@ wss.on('connection', ws => {
   ws.buckets = {};
   ws.on('pong', () => { ws.alive = true; });
   ws.on('error', () => {});
-  ws.on('close', () => leaveRoom(ws, false));
+  ws.on('close', () => {
+    if (ws.companion && ws.room) leaveCompanion(ws);
+    else leaveRoom(ws, false);
+  });
 
   ws.on('message', raw => {
     let message;
@@ -384,9 +471,14 @@ wss.on('connection', ws => {
 
     if (message.type === 'ping') return send(ws, { type: 'pong', clientTime: message.clientTime, serverTime: Date.now() });
     if (message.type === 'join') return join(ws, message);
+    if (message.type === 'companion') return companion(ws, message);
 
     const room = ws.room;
     if (!room) return;
+    if (ws.companion) {
+      if (['load', 'play', 'pause', 'seek', 'tick'].includes(message.type)) hostCommand(room, ws, message);
+      return;
+    }
 
     switch (message.type) {
       case 'leave':
@@ -401,9 +493,12 @@ wss.on('connection', ws => {
         break;
       }
       case 'media': {
-        const mic = message.mic === true;
-        const cam = message.cam === true;
-        if (mic === ws.mic && cam === ws.cam) break;
+        const allowed = extras.can(room, ws, 'webcam');
+        const mic = allowed && message.mic === true;
+        const cam = allowed && message.cam === true;
+        const screen = message.screen === true && ws.clientId === room.hostId;
+        if (mic === ws.mic && cam === ws.cam && screen === ws.screen) break;
+        ws.screen = screen;
         ws.mic = mic;
         ws.cam = cam;
         publishPeople(room);
@@ -412,6 +507,7 @@ wss.on('connection', ws => {
       case 'chat': {
         const text = String(message.text || '').trim().slice(0, 500);
         if (!text) break;
+        if (!extras.can(room, ws, 'chat')) return send(ws, { type: 'denied', text: 'Chat is limited in this room.' });
         if (!allow(ws, 'chat', 8, 1)) return send(ws, { type: 'denied', text: 'You are sending messages too quickly.' });
         addChat(room, { from: ws.clientId, name: ws.name, text });
         break;
@@ -432,9 +528,15 @@ wss.on('connection', ws => {
         hostCommand(room, ws, message);
         break;
       default:
+        actions.handle(room, ws, message);
     }
   });
 });
+
+const actions = createActions({
+  rooms, send, broadcast, publishState, publishPeople, addChat, notice, leaveRoom, mediaMeta, allow, expireRoom,
+});
+
 
 const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
@@ -447,12 +549,14 @@ heartbeat.unref();
 
 function shutdown() {
   clearInterval(heartbeat);
+  extras.writeStore(rooms);
   for (const ws of wss.clients) ws.close(1012, 'restarting');
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1000).unref();
 }
 
 if (require.main === module) {
+  extras.restore(createRoom);
   server.listen(CONFIG.port, () => {
     console.log(`Showroom listening on ${tls ? 'https' : 'http'}://localhost:${server.address().port}`);
     if (!list(env.TURN_URLS).length) console.log('No TURN server configured: camera and mic may fail on some networks.');

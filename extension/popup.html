@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Showroom Sync</title>
+<style>
+  body { width: 280px; margin: 0; padding: 16px; background: #151417; color: #eee7de; font: 13px/1.45 system-ui, sans-serif; }
+  h1 { font: 400 18px Georgia, serif; margin: 0 0 12px; }
+  label { display: block; color: #bcb4ad; margin-bottom: 6px; }
+  input, button { box-sizing: border-box; width: 100%; height: 36px; border-radius: 8px; font: inherit; }
+  input { padding: 0 10px; background: #0e0d0f; color: inherit; border: 1px solid #38343a; }
+  button { margin-top: 8px; border: 0; background: #c48b9b; color: #1c1014; font-weight: 600; cursor: pointer; }
+  #stop { background: #262328; color: #eee7de; }
+  p { margin: 12px 0 0; color: #bcb4ad; }
+</style>
+<h1>Showroom Sync</h1>
+<label for="key">Sync key from your room</label>
+<input id="key" autocomplete="off" spellcheck="false">
+<button id="start">Sync this tab</button>
+<button id="stop" hidden>Stop syncing</button>
+<p id="status" role="status"></p>
+<p id="detail"></p>
+<script src="popup.js"></script>

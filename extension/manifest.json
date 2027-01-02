@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Showroom Sync",
+  "version": "1.1.0",
+  "description": "Lets your Showroom room control the video playing in this tab.",
+  "permissions": [
+    "scripting",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Showroom Sync"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "presence.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

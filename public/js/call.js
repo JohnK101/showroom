@@ -1,21 +1,23 @@
 // Camera and microphone as a peer-to-peer mesh (one connection per other person).
 // For each pair only one side (the "leader") ever makes offers, so offers cannot collide.
-// Every connection carries one audio and one video slot from the start; turning a
+// Every connection carries four slots (mic, camera, screen, screen sound) from the start; turning a
 // device on or off only swaps the track in its slot and needs no renegotiation.
 
-export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange, onError }) {
+const SLOTS = [['audio', 'audio'], ['video', 'video'], ['screen', 'video'], ['screenAudio', 'audio']];
+
+export function createCall({ signal, onRemoteStream, onRemoteScreen, onPeerState, onLocalChange, onError }) {
   let myId = null;
   let iceServers = [];
   const peers = new Map(); // id -> peer record
   const attempts = new Map();
   let roster = [];
-  const local = { audio: null, video: null }; // live tracks
+  const local = { audio: null, video: null, screen: null, screenAudio: null }; // live tracks
   const busy = { audio: false, video: false };
   const stream = new MediaStream();
   let micOn = false;
   let camOn = false;
 
-  const report = () => onLocalChange({ mic: micOn, cam: camOn, stream, busy: { ...busy } });
+  const report = () => onLocalChange({ mic: micOn, cam: camOn, screen: !!local.screen, stream, busy: { ...busy } });
 
   function drop(id) {
     const peer = peers.get(id);
@@ -26,6 +28,7 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
     peer.pc.ontrack = peer.pc.onicecandidate = peer.pc.onnegotiationneeded = peer.pc.onconnectionstatechange = null;
     peer.pc.close();
     onRemoteStream(id, null);
+    onRemoteScreen(id, null);
     onPeerState(id, null);
   }
 
@@ -33,14 +36,16 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
 
   function open(id, generation) {
     const pc = new RTCPeerConnection({ iceServers });
-    const peer = { pc, generation, remote: new MediaStream(), retry: null, watchdog: null, queue: Promise.resolve() };
+    const peer = { pc, generation, remote: new MediaStream(), shared: new MediaStream(), retry: null, watchdog: null, queue: Promise.resolve() };
     peers.set(id, peer);
     const current = () => peers.get(id) === peer;
 
-    pc.ontrack = ({ track }) => {
-      peer.remote.getTracks().filter(t => t.kind === track.kind && t !== track).forEach(t => peer.remote.removeTrack(t));
-      if (!peer.remote.getTracks().includes(track)) peer.remote.addTrack(track);
-      onRemoteStream(id, peer.remote);
+    pc.ontrack = ({ track, transceiver }) => {
+      const screen = pc.getTransceivers().indexOf(transceiver) >= 2;
+      const target = screen ? peer.shared : peer.remote;
+      target.getTracks().filter(t => t.kind === track.kind && t !== track).forEach(t => target.removeTrack(t));
+      if (!target.getTracks().includes(track)) target.addTrack(track);
+      (screen ? onRemoteScreen : onRemoteStream)(id, target);
     };
     pc.onicecandidate = ({ candidate }) => { if (candidate) signal(id, { generation, candidate }); };
     pc.onconnectionstatechange = () => {
@@ -60,9 +65,9 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
     if (peers.has(id)) return;
     const peer = open(id, Math.random().toString(36).slice(2, 10));
     const { pc } = peer;
-    for (const kind of ['audio', 'video']) {
+    for (const [slot, kind] of SLOTS) {
       const transceiver = pc.addTransceiver(kind, { direction: 'sendrecv' });
-      if (local[kind]) transceiver.sender.replaceTrack(local[kind]).catch(() => {});
+      if (local[slot]) fillSlot(transceiver.sender, slot);
     }
     pc.onnegotiationneeded = async () => {
       try {
@@ -84,16 +89,24 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
 
   function publish() {
     for (const peer of peers.values()) {
-      for (const transceiver of peer.pc.getTransceivers()) {
-        transceiver.sender.replaceTrack(local[transceiver.receiver.track.kind]).catch(() => {});
-      }
+      peer.pc.getTransceivers().forEach((t, i) => fillSlot(t.sender, SLOTS[i][0]));
     }
+  }
+
+  function fillSlot(sender, slot) {
+    return sender.replaceTrack(local[slot]).then(() => {
+      if (slot !== 'screen' || !local.screen) return;
+      const parameters = sender.getParameters();
+      if (!parameters.encodings?.length) return;
+      parameters.encodings[0].maxBitrate = 2_500_000;
+      return sender.setParameters(parameters);
+    }).catch(() => {});
   }
 
   // Connect to anyone when either end has a device on.
   function connectAll() {
     for (const person of roster) {
-      if (person.id !== myId && leads(person.id) && (local.audio || local.video || person.mic || person.cam)) lead(person.id);
+      if (person.id !== myId && leads(person.id) && (local.audio || local.video || local.screen || person.mic || person.cam || person.screen)) lead(person.id);
     }
   }
 
@@ -168,9 +181,9 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
     try {
       if (data.description?.type === 'offer' && !leads(from)) {
         await pc.setRemoteDescription(data.description);
-        for (const transceiver of pc.getTransceivers()) {
+        for (const [i, transceiver] of pc.getTransceivers().entries()) {
           transceiver.direction = 'sendrecv';
-          await transceiver.sender.replaceTrack(local[transceiver.receiver.track.kind]);
+          await fillSlot(transceiver.sender, SLOTS[i][0]);
         }
         await pc.setLocalDescription();
         signal(from, { generation: peer.generation, description: pc.localDescription });
@@ -214,6 +227,33 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
       if (!peer || peer.generation !== data.generation) return; // left over from an older connection
       peer.queue = peer.queue.then(() => (peers.get(from) === peer ? handle(from, peer, data) : null));
     },
+    async shareScreen() {
+      if (local.screen) return;
+      let media;
+      try {
+        media = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30 }, width: { max: 1280 }, height: { max: 720 } },
+          // Movie sound must not go through voice processing.
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        });
+      } catch (error) {
+        if (error.name !== 'NotAllowedError') onError('This browser could not share the screen.');
+        return;
+      }
+      local.screen = media.getVideoTracks()[0];
+      local.screenAudio = media.getAudioTracks()[0] || null;
+      local.screen.contentHint = 'motion';
+      local.screen.onended = () => this.stopScreen();
+      if (!local.screenAudio) onError('Sharing without sound. Stop, then share a browser tab with "Share tab audio" ticked.');
+      publish();
+      connectAll();
+      report();
+    },
+    stopScreen() {
+      for (const slot of ['screen', 'screenAudio']) { local[slot]?.stop(); local[slot] = null; }
+      publish();
+      report();
+    },
     toggleMic: () => set('audio', !micOn),
     toggleCam: () => set('video', !camOn),
     reset() {
@@ -224,9 +264,10 @@ export function createCall({ signal, onRemoteStream, onPeerState, onLocalChange,
       this.reset();
       release('audio');
       release('video');
+      this.stopScreen();
       micOn = camOn = false;
       report();
     },
-    state: () => ({ mic: micOn, cam: camOn }),
+    state: () => ({ mic: micOn, cam: camOn, screen: !!local.screen }),
   };
 }

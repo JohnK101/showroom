@@ -109,3 +109,36 @@ test('room limit, unknown codes, signalling and TURN credentials', async () => {
   const turn = a.last('welcome').iceServers.find(s => s.credential);
   assert.match(turn.username, /^\d+:showroom$/);
 });
+
+test('the extension acts only with its owner’s key and rights', async () => {
+  const host = await client('room0007', 'a');
+  const guest = await client('room0007', 'b');
+  const attach = async key => {
+    const ws = new WebSocket(url);
+    const c = { ws, messages: [], send: m => ws.send(JSON.stringify(m)), last: t => c.messages.filter(m => m.type === t).at(-1) };
+    open.add(c);
+    ws.on('message', d => c.messages.push(JSON.parse(d)));
+    await new Promise(r => ws.on('open', r));
+    c.send({ type: 'companion', room: 'room0007', key });
+    await sleep(60);
+    return c;
+  };
+  assert.ok((await attach('wrong-key')).last('error'));
+  const guestExt = await attach(guest.last('welcome').syncKey);
+  guestExt.send({ type: 'load', url: 'sync:nope' });
+  await sleep(50);
+  assert.equal(guest.last('state'), undefined);
+
+  const hostExt = await attach(host.last('welcome').syncKey);
+  hostExt.send({ type: 'load', url: 'sync:film', meta: { duration: 600, title: 'A film' } });
+  hostExt.send({ type: 'play', url: 'sync:film', time: 30 });
+  await sleep(60);
+  assert.equal(guest.last('state').state.meta.title, 'A film');
+  assert.equal(guestExt.last('state').state.playing, true);
+  host.send({ type: 'seek', url: 'sync:film', time: 300 });
+  await sleep(60);
+  assert.equal(hostExt.last('state').own, false);
+  assert.ok(hostExt.last('state').state.time >= 300);
+  await close(hostExt);
+  assert.equal(guest.last('state').state.playing, false);
+});

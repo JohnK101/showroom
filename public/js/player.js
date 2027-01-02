@@ -5,9 +5,11 @@
 //   ready(), change(), blocked(), external(playing), jumped(t), error(text)
 
 const VIDEO_EXT = /\.(mp4|webm|ogv|ogg|mov|m4v|mkv)$/i;
+const AUDIO_EXT = /\.(mp3|m4a|aac|opus|wav|flac|oga)$/i;
 
 export function parseSource(input) {
   if (!input) return null;
+  if (input.startsWith('sync:')) return { kind: 'sync' };
   if (input.startsWith('local:')) return { kind: 'local', name: input.slice(6) };
   let url;
   try { url = new URL(input); } catch { return null; }
@@ -20,6 +22,19 @@ export function parseSource(input) {
     id = url.searchParams.get('v') || (url.pathname.match(/^\/(?:embed|shorts|live|v)\/([\w-]+)/) || [])[1];
   }
   if (id && /^[\w-]{6,20}$/.test(id)) return { kind: 'youtube', id };
+  let found;
+  if ((host === 'vimeo.com' && (found = url.pathname.match(/^\/(\d+)(?:\/(\w+))?/)))
+      || (host === 'player.vimeo.com' && (found = url.pathname.match(/^\/video\/(\d+)/)))) {
+    const hash = found[2] || url.searchParams.get('h');
+    return { kind: 'vimeo', src: `https://vimeo.com/${found[1]}${hash ? `/${hash}` : ''}` };
+  }
+  if (host === 'soundcloud.com' && url.pathname.split('/').filter(Boolean).length >= 2) return { kind: 'soundcloud', src: url.href };
+  if (host === 'twitch.tv') {
+    if ((found = url.pathname.match(/^\/videos\/(\d+)/))) return { kind: 'twitch', video: found[1] };
+    if ((found = url.pathname.match(/^\/(\w{3,25})\/?$/))) return { kind: 'twitch', channel: found[1] };
+  }
+  // A radio stream has no file extension, so the host marks it with #audio.
+  if (url.hash === '#audio' || AUDIO_EXT.test(url.pathname)) return { kind: 'audio', src: url.href };
   if (VIDEO_EXT.test(url.pathname)) return { kind: 'video', src: url.href };
   if (/\.m3u8$/i.test(url.pathname)) return { kind: 'hls', src: url.href };
   if (host === 'dropbox.com') {
@@ -31,7 +46,6 @@ export function parseSource(input) {
   let m;
   const embed = src => ({ kind: 'embed', src });
   if (host === 'drive.google.com' && (m = url.pathname.match(/\/file\/d\/([^/]+)/))) return embed(`https://drive.google.com/file/d/${m[1]}/preview`);
-  if (host === 'vimeo.com' && (m = url.pathname.match(/^\/(\d+)/))) return embed(`https://player.vimeo.com/video/${m[1]}`);
   if (host === 'dailymotion.com' && (m = url.pathname.match(/^\/video\/(\w+)/))) return embed(`https://www.dailymotion.com/embed/video/${m[1]}`);
   if (host === 'archive.org' && (m = url.pathname.match(/^\/details\/([^/]+)/))) return embed(`https://archive.org/embed/${m[1]}`);
   return embed(url.href);
@@ -74,7 +88,10 @@ export function createVideoPlayer(mount, source, on) {
       });
     },
     pause() { wanted = false; video.pause(); },
-    seek(t) { video.currentTime = Math.max(0, Math.min(t, video.duration || t)); },
+    seek(t) {
+      if (video.duration === Infinity && source.kind === 'audio') return; // live radio
+      video.currentTime = Math.max(0, Math.min(t, video.duration || t));
+    },
     time: () => video.currentTime || 0,
     duration: () => (Number.isFinite(video.duration) ? video.duration : 0),
     paused: () => video.paused,
@@ -99,7 +116,7 @@ export function createVideoPlayer(mount, source, on) {
   video.addEventListener('loadedmetadata', () => { if (!dead) { player.ready = true; on.ready(); } });
   video.addEventListener('durationchange', () => !dead && on.change());
   for (const name of ['waiting', 'playing', 'canplay', 'seeked']) video.addEventListener(name, () => !dead && on.change());
-  video.addEventListener('ended', () => { if (!dead) { wanted = false; on.external(false); } });
+  video.addEventListener('ended', () => { if (!dead) { wanted = false; on.external(false); on.ended?.(); } });
   // Play or pause that we did not ask for: lock screen, media keys, phone call, headphones pulled.
   video.addEventListener('play', () => { if (!dead && !wanted && !video.paused) { wanted = true; on.external(true); } });
   video.addEventListener('pause', () => { if (!dead && wanted && video.paused && !video.ended) { wanted = false; on.external(false); } });
@@ -224,6 +241,7 @@ export function createYouTubePlayer(mount, source, on) {
           if (Date.now() < quietUntil) return;
           if (event.data === 1 && !wanted) { wanted = true; on.external(true); }
           else if ((event.data === 2 || event.data === 0) && wanted) { wanted = false; on.external(false); }
+          if (event.data === 0) on.ended?.();
         },
         onError(event) {
           if (!dead) on.error(YT_ERRORS[event.data] || 'YouTube could not play this video.');
@@ -235,6 +253,146 @@ export function createYouTubePlayer(mount, source, on) {
   });
 
   return player;
+}
+
+// Shared base for players that only report their state through events.
+function createRemotePlayer(mount, on, name, setup) {
+  const holder = document.createElement('div');
+  mount.append(holder);
+  const now = { time: 0, duration: 0, paused: true, buffering: false, ended: false };
+  let api = null;
+  let dead = false;
+  let wanted = false;
+  let quietUntil = 0;
+  let volume = null;
+  const hush = () => { quietUntil = Date.now() + 1200; };
+
+  const player = {
+    ready: false,
+    canRate: false,
+    play() {
+      wanted = true;
+      hush();
+      api.play();
+      setTimeout(() => { if (!dead && wanted && now.paused && !now.ended) { wanted = false; on.blocked(); } }, 3000);
+    },
+    pause() { wanted = false; hush(); api.pause(); },
+    seek(t) { hush(); now.time = t; api.seek(t); },
+    time: () => now.time,
+    duration: () => now.duration,
+    paused: () => now.paused,
+    buffering: () => now.buffering,
+    ended: () => now.ended,
+    setRate() {},
+    setVolume(v, muted) { volume = muted ? 0 : v; if (player.ready) api.volume(volume); },
+    destroy() {
+      dead = true;
+      player.ready = false;
+      try { api?.destroy?.(); } catch { /* already gone */ }
+      mount.textContent = '';
+    },
+  };
+
+  const report = {
+    alive: () => !dead,
+    ready(adapter) {
+      if (dead) return;
+      api = adapter;
+      player.ready = true;
+      if (volume !== null) api.volume(volume);
+      on.ready();
+    },
+    set(values) { if (!dead) { Object.assign(now, values); on.change(); } },
+    time(t) { if (!dead) now.time = t; },
+    playing(playing) {
+      if (dead) return;
+      now.paused = !playing;
+      if (playing) now.ended = false;
+      on.change();
+      if (Date.now() < quietUntil || playing === wanted) return;
+      wanted = playing;
+      on.external(playing);
+    },
+    ended() { if (!dead) { now.paused = now.ended = true; wanted = false; on.external(false); on.ended?.(); } },
+    error(text) { if (!dead) on.error(text); },
+  };
+
+  Promise.resolve().then(() => setup(holder, report)).catch(() => {
+    report.error(`Could not load the ${name} player. Check your connection or content blocker, then press Re-sync.`);
+  });
+  return player;
+}
+
+export function createVimeoPlayer(mount, source, on) {
+  return createRemotePlayer(mount, on, 'Vimeo', async (holder, report) => {
+    await loadScript('https://player.vimeo.com/api/player.js');
+    if (!report.alive()) return;
+    const vimeo = new window.Vimeo.Player(holder, { url: source.src, playsinline: true, responsive: false, dnt: true });
+    vimeo.on('play', () => report.playing(true));
+    vimeo.on('pause', () => report.playing(false));
+    vimeo.on('ended', () => report.ended());
+    vimeo.on('timeupdate', e => report.time(e.seconds));
+    vimeo.on('seeked', e => report.set({ time: e.seconds }));
+    vimeo.on('bufferstart', () => report.set({ buffering: true }));
+    vimeo.on('bufferend', () => report.set({ buffering: false }));
+    await vimeo.ready().catch(() => { report.error('This Vimeo video is private or cannot be embedded.'); throw new Error('stop'); });
+    report.set({ duration: await vimeo.getDuration() });
+    const quiet = promise => promise.catch(() => {});
+    report.ready({
+      play: () => quiet(vimeo.play()), pause: () => quiet(vimeo.pause()), seek: t => quiet(vimeo.setCurrentTime(t)),
+      volume: v => quiet(vimeo.setVolume(v)), destroy: () => quiet(vimeo.destroy()),
+    });
+  });
+}
+
+export function createSoundCloudPlayer(mount, source, on) {
+  return createRemotePlayer(mount, on, 'SoundCloud', async (holder, report) => {
+    await loadScript('https://w.soundcloud.com/player/api.js');
+    if (!report.alive()) return;
+    const frame = document.createElement('iframe');
+    frame.allow = 'autoplay; encrypted-media';
+    frame.title = 'SoundCloud player';
+    frame.src = 'https://w.soundcloud.com/player/?' + new URLSearchParams({ url: source.src, visual: 'true', auto_play: 'false' });
+    holder.append(frame);
+    const widget = window.SC.Widget(frame);
+    const { Events } = window.SC.Widget;
+    widget.bind(Events.PLAY, () => report.playing(true));
+    widget.bind(Events.PAUSE, () => report.playing(false));
+    widget.bind(Events.FINISH, () => report.ended());
+    widget.bind(Events.PLAY_PROGRESS, e => report.time(e.currentPosition / 1000));
+    widget.bind(Events.ERROR, () => report.error('SoundCloud could not play this track.'));
+    widget.bind(Events.READY, () => widget.getDuration(ms => {
+      report.set({ duration: ms / 1000 });
+      report.ready({ play: () => widget.play(), pause: () => widget.pause(), seek: t => widget.seekTo(t * 1000), volume: v => widget.setVolume(v * 100) });
+    }));
+  });
+}
+
+export function createTwitchPlayer(mount, source, on) {
+  return createRemotePlayer(mount, on, 'Twitch', async (holder, report) => {
+    await loadScript('https://player.twitch.tv/js/embed/v1.js');
+    if (!report.alive()) return;
+    const twitch = new window.Twitch.Player(holder, {
+      width: '100%', height: '100%', autoplay: false, parent: [location.hostname],
+      ...(source.video ? { video: source.video } : { channel: source.channel }),
+    });
+    const { Player } = window.Twitch;
+    let timer = null;
+    const tick = () => report.time(source.video ? twitch.getCurrentTime() : 0);
+    twitch.addEventListener(Player.PLAY, () => report.playing(true));
+    twitch.addEventListener(Player.PAUSE, () => report.playing(false));
+    twitch.addEventListener(Player.ENDED, () => report.ended());
+    twitch.addEventListener(Player.READY, () => {
+      timer = setInterval(() => { tick(); if (source.video) report.time(twitch.getCurrentTime()); }, 500);
+      setTimeout(() => {
+        report.set({ duration: source.video ? twitch.getDuration() : 0 });
+        report.ready({
+          play: () => twitch.play(), pause: () => twitch.pause(), seek: t => { if (source.video) twitch.seek(t); },
+          volume: v => { twitch.setMuted(v === 0); twitch.setVolume(v); }, destroy: () => clearInterval(timer),
+        });
+      }, 300);
+    });
+  });
 }
 
 export function createEmbed(mount, source) {

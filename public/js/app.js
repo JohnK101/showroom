@@ -1,5 +1,8 @@
 import { icon, paintIcons } from './icons.js';
-import { parseSource, createVideoPlayer, createYouTubePlayer, createEmbed } from './player.js';
+import { parseSource, createVideoPlayer, createYouTubePlayer, createVimeoPlayer, createSoundCloudPlayer, createTwitchPlayer, createEmbed } from './player.js';
+import { createLibrary } from './library.js';
+import { createSettings } from './settings.js';
+import { richText, el } from './text.js';
 import { createCall } from './call.js';
 import { createBubbles } from './bubbles.js';
 
@@ -19,17 +22,30 @@ const randomId = length => Array.from(crypto.getRandomValues(new Uint8Array(leng
 const clientId = session.get('showroom.client') || randomId(20);
 session.set('showroom.client', clientId);
 
+// Follows this browser, so moderator rights and bans survive a new tab.
+const userKey = local.get('showroom.user') || randomId(24);
+local.set('showroom.user', userKey);
+
+const LEVELS = { member: 0, moderator: 1, owner: 2 };
+
 const app = {
+  room: { title: '', accent: 'amber', saved: false, perms: { chat: 'member', webcam: 'member', player: 'owner', playlist: 'member', colors: 'moderator' } },
+  uploadLimit: 0,
   roomId: null,
   name: '',
   mustExist: false,
   joined: false,     // welcomed by the server on the current connection
   inRoom: false,     // the room screen is showing
   isHost: false,
+  syncKey: '',
   people: [],
   shared: { url: '', meta: null, playing: false, stalled: false, time: 0, at: 0, rev: -1 },
   clockOffset: 0,    // server time minus local time
 };
+
+const myRank = () => (app.isHost ? 2 : LEVELS[app.people.find(p => p.id === clientId)?.role] || 0);
+const can = what => myRank() >= LEVELS[app.room.perms[what]];
+const canPlay = () => app.joined && can('player');
 
 const serverNow = () => Date.now() + app.clockOffset;
 const expected = () => {
@@ -66,7 +82,7 @@ function connect() {
     if (ws !== socket) return;
     bestRtt = Infinity;
     ping();
-    send({ type: 'join', room: app.roomId, clientId, name: app.name, mustExist: app.mustExist, ownerKey: local.get(`showroom.owner.${app.roomId}`) });
+    send({ type: 'join', room: app.roomId, clientId, name: app.name, mustExist: app.mustExist, userKey, ownerKey: local.get(`showroom.owner.${app.roomId}`) });
   };
   ws.onmessage = event => {
     if (ws !== socket) return;
@@ -131,11 +147,15 @@ const handlers = {
     app.joined = true;
     app.isHost = message.isHost;
     app.people = message.people;
+    app.syncKey = message.syncKey;
     retries = 0;
     app.clockOffset = bestRtt === Infinity ? message.serverTime - Date.now() : app.clockOffset;
     if (message.ownerKey) local.set(`showroom.owner.${app.roomId}`, message.ownerKey);
     app.mustExist = false;
+    app.uploadLimit = message.uploadLimit;
     enterRoom();
+    applyRoom(message.room);
+    library.update(message.library);
     setConnection('online');
     call.configure(message.you, message.iceServers);
     call.reset();
@@ -166,16 +186,29 @@ const handlers = {
     app.people = message.people;
     call.sync(app.people);
     render();
+    library.render();
+    settings.refresh();
+    showScreen();
   },
+  room(message) {
+    applyRoom(message.room);
+    settings.refresh();
+    // A camera or mic that is no longer allowed is switched off here too.
+    if (!can('webcam')) { if (call.state().mic) call.toggleMic(); if (call.state().cam) call.toggleCam(); }
+    render();
+    library.render();
+  },
+  library(message) { library.update(message.library); render(); },
   host(message) {
     if (message.you === app.isHost) return;
     app.isHost = message.you;
+    if (!message.you) call.stopScreen();
     if (message.you) toast('You are now controlling playback');
     render();
     sync(true);
   },
   state(message) {
-    applyState(message.state, message.action);
+    applyState(message.state, message.action, message.by);
   },
   chat(message) { chat.add(message.entry); },
   react(message) { showReaction(message); },
@@ -198,18 +231,21 @@ let lastSeekAt = 0;
 let ownCommandUntil = 0;   // the host's own echo should not seek the host's player
 let stallSince = 0;
 let lastTick = 0;
+let loadedMedia = null;
+let tickHoldUntil = 0;     // after someone else's command, do not report an old position
 
 const savedVolume = Number(local.get('showroom.volume') ?? 1);
 const sound = { volume: Number.isFinite(savedVolume) ? savedVolume : 1, muted: false };
 
-function applyState(state, action) {
+function applyState(state, action, by) {
   if (state.rev < app.shared.rev) return;
   const previous = app.shared;
   app.shared = state;
-  const changed = state.url !== loadedUrl;
+  const changed = state.url !== loadedUrl || state.mediaId !== loadedMedia;
   if (changed) buildPlayer();
   // The host's player is the source of truth while it plays; only follow real commands.
-  const ownEcho = app.isHost && !changed && Date.now() < ownCommandUntil;
+  const ownEcho = app.isHost && !changed && Date.now() < ownCommandUntil && (!by || by === clientId);
+  if (app.isHost && by && by !== clientId && action !== 'tick') tickHoldUntil = Date.now() + 1500;
   if (!ownEcho && !(app.isHost && action === 'tick')) {
     const jumped = action === 'seek' || previous.playing !== state.playing || action === 'reassert';
     sync(jumped);
@@ -225,8 +261,10 @@ function buildPlayer() {
   blocked = false;
   stallSince = 0;
   loadedUrl = app.shared.url;
+  loadedMedia = app.shared.mediaId;
   const source = parseSource(app.shared.url);
   sourceKind = source?.kind || null;
+  $('stage').classList.toggle('audio', sourceKind === 'audio');
   if (!source) return;
 
   const events = {
@@ -235,7 +273,12 @@ function buildPlayer() {
       player?.setVolume(sound.volume, sound.muted);
       checkLocalCopy();
       sync(true);
+      // Videos started from a playlist begin by themselves.
+      if (app.isHost && app.shared.autostart && !app.shared.playing) command('play', 0);
       render();
+    },
+    ended() {
+      if (app.isHost) send({ type: 'ended', mediaId: app.shared.mediaId });
     },
     change: () => render(),
     blocked() { blocked = true; render(); },
@@ -251,9 +294,14 @@ function buildPlayer() {
   };
 
   if (source.kind === 'youtube') player = createYouTubePlayer($('player'), source, events);
-  else if (source.kind === 'video' || source.kind === 'hls') {
+  else if (source.kind === 'vimeo') player = createVimeoPlayer($('player'), source, events);
+  else if (source.kind === 'soundcloud') player = createSoundCloudPlayer($('player'), source, events);
+  else if (source.kind === 'twitch') player = createTwitchPlayer($('player'), source, events);
+  else if (source.kind === 'video' || source.kind === 'hls' || source.kind === 'audio') {
     if (location.protocol === 'https:' && source.src.startsWith('http://')) playerError = 'This link is not secure (http), so the browser will not play it on an https page.';
     else player = createVideoPlayer($('player'), source, events);
+  } else if (source.kind === 'sync') {
+    // Played in another tab, driven by the extension; only the timeline lives here.
   } else if (source.kind === 'local') {
     if (localFile && (localFile.forUrl === app.shared.url)) player = createVideoPlayer($('player'), { kind: 'video', src: localFile.url }, events);
   } else {
@@ -312,9 +360,9 @@ setInterval(() => {
     const actual = player.time();
     const changed = stalled !== s.stalled;
     const drifted = !buffering && Math.abs(actual - expected()) > 0.4;
-    if (now > ownCommandUntil && (changed || drifted) && now - lastTick > 800) {
+    if (now > ownCommandUntil && now > tickHoldUntil && (changed || drifted) && now - lastTick > 800) {
       lastTick = now;
-      send({ type: 'tick', url: s.url, time: actual, at: serverNow(), stalled });
+      send({ type: 'tick', url: s.url, time: actual, at: serverNow(), stalled, rev: s.rev });
     }
     return;
   }
@@ -339,8 +387,8 @@ setInterval(() => {
 
 // A command from the host's controls: drive the local player, then tell the room.
 function command(type, time, { alreadyApplied = false } = {}) {
-  if (!app.isHost || !app.joined || !app.shared.url) return;
-  const duration = player?.ready ? player.duration() : 0;
+  if (!canPlay() || !app.shared.url) return;
+  const duration = player?.ready ? player.duration() : app.shared.meta?.duration || 0;
   const t = Math.max(0, duration ? Math.min(time, duration) : time);
   const playing = type === 'seek' ? app.shared.playing : type === 'play';
   app.shared = { ...app.shared, playing, stalled: false, time: t, at: serverNow() };
@@ -361,9 +409,9 @@ function command(type, time, { alreadyApplied = false } = {}) {
 const currentTime = () => (player?.ready ? player.time() : expected());
 
 function togglePlay() {
-  if (!app.isHost) return;
+  if (!canPlay()) return;
   if (app.shared.playing) return command('pause', currentTime());
-  const duration = player?.ready ? player.duration() : 0;
+  const duration = player?.ready ? player.duration() : app.shared.meta?.duration || 0;
   const t = currentTime();
   command('play', duration && t >= duration - 0.3 ? 0 : t);
 }
@@ -399,7 +447,7 @@ function renderTimeline() {
   if (Number(timeline.max) !== max) timeline.max = max;
   if (!scrubbing) timeline.value = duration ? Math.min(time, duration) : 0;
   fill(timeline);
-  timeline.disabled = !app.isHost || !app.joined || !duration;
+  timeline.disabled = !canPlay() || !duration;
   setText($('timeNow'), sourceKind === 'embed' ? '--:--' : format(time));
   setText($('timeTotal'), duration ? format(duration) : player?.ready && sourceKind === 'hls' ? 'Live' : '--:--');
   timeline.setAttribute('aria-valuetext', `${format(time)} of ${format(duration)}`);
@@ -410,12 +458,15 @@ function renderStage() {
   const s = app.shared;
   const source = s.url ? parseSource(s.url) : null;
   const needsFile = source?.kind === 'local' && !player;
-  const showEmpty = !source || needsFile || !!playerError;
+  const synced = source?.kind === 'sync';
+  const sharing = call.state().screen;
+  const watching = !$('screenVideo').hidden;
+  const showEmpty = !watching && (sharing || !source || needsFile || synced || !!playerError);
   $('emptyState').hidden = !showEmpty;
   if (showEmpty) {
     let title = 'Nothing playing yet';
-    let text = app.isHost ? 'Paste a link or pick a file. Invite someone whenever you like.' : 'The host is choosing the movie.';
-    let action = app.isHost ? 'Choose a movie' : '';
+    let text = can('player') ? 'Search above, paste a link or upload a video.' : 'The host is choosing the movie. You can add ideas to the playlist.';
+    let action = can('player') ? 'Choose a movie' : '';
     if (needsFile) {
       title = 'Choose your copy of the movie';
       text = `This room is watching a local file: ${source.name}. It is not uploaded, so pick the same movie from this device.`;
@@ -423,7 +474,16 @@ function renderStage() {
     } else if (playerError) {
       title = 'This video cannot play';
       text = playerError;
-      action = app.isHost ? 'Choose another' : '';
+      action = can('player') ? 'Choose another' : '';
+    } else if (sharing) {
+      title = 'You are sharing your screen';
+      text = synced ? 'Keep the movie tab open. This timeline controls it.' : 'Keep the movie tab open. Press play and pause there, or add the sync extension to use this timeline.';
+      action = 'Sharing options';
+    } else if (synced) {
+      title = app.shared.meta?.title || 'Playing in another tab';
+      text = app.isHost ? 'Watch in your movie tab. This timeline controls it. To show it to people without the extension, share that tab.'
+        : 'Open the same movie and connect the sync extension, or ask the host to share their screen.';
+      action = app.isHost ? 'Sharing options' : 'Get my sync key';
     }
     setText($('emptyTitle'), title);
     setText($('emptyText'), text);
@@ -433,22 +493,37 @@ function renderStage() {
   }
 
   let loading = '';
-  if (app.inRoom && !app.joined) loading = 'Reconnecting';
+  if (watching) loading = app.joined ? '' : 'Reconnecting';
+  else if (app.inRoom && !app.joined) loading = 'Reconnecting';
   else if (player && !playerError && !player.ready) loading = 'Loading movie';
   else if (player?.ready && s.playing && s.stalled && !app.isHost) loading = 'Waiting for the host to buffer';
   else if (player?.ready && s.playing && !blocked && player.buffering()) loading = 'Buffering';
   $('loading').hidden = !loading;
   setText($('loadingText'), loading);
 
-  $('tapBtn').hidden = !(blocked && s.playing && player);
+  $('tapBtn').hidden = !(watching ? $('screenVideo').paused : blocked && s.playing && player);
+  setText($('tapText'), watching ? 'Tap to watch' : 'Tap to join playback');
   // Guests never drive the player directly.
-  $('stage').classList.toggle('guarded', !app.isHost && sourceKind === 'youtube' && !playerError);
+  $('stage').classList.toggle('guarded', !app.isHost && !blocked && ['youtube', 'vimeo', 'soundcloud', 'twitch'].includes(sourceKind) && !playerError);
 }
+
+// Extensions only run in desktop Chromium browsers, so phones are never asked.
+const canExtend = !!window.chrome && matchMedia('(pointer: fine)').matches;
+const hasExtension = () => !!document.documentElement.dataset.showroomSync;
+
+function renderExtension() {
+  $('extPrompt').hidden = !(canExtend && app.isHost && !hasExtension() && !local.get('showroom.extLater'));
+  $('extInstall').hidden = !canExtend || hasExtension();
+  $('extReady').hidden = !hasExtension();
+}
+// The extension announces itself shortly after the page loads.
+new MutationObserver(() => app.inRoom && renderExtension()).observe(document.documentElement, { attributeFilter: ['data-showroom-sync'] });
 
 function render() {
   if (!app.inRoom) return;
+  renderExtension();
   const s = app.shared;
-  const controllable = !!s.url && sourceKind !== 'embed' && app.isHost && app.joined && !playerError && !!player?.ready;
+  const controllable = !!s.url && sourceKind !== 'embed' && canPlay() && !playerError && (!!player?.ready || sourceKind === 'sync' && !!s.meta?.duration);
 
   $('playBtn').disabled = !controllable;
   setIcon($('playBtn'), s.playing ? 'pause' : 'play');
@@ -459,10 +534,15 @@ function render() {
   const role = sourceKind === 'embed'
     ? 'Not synchronised. Everyone presses play on the page itself.'
     : app.isHost ? 'You’re hosting. Everyone follows your timeline.'
+      : can('player') ? 'You can control playback for everyone.'
       : host ? `Following ${host.name}.` : 'Waiting for the host to return.';
   setText($('roleText'), role);
 
-  const canChoose = app.joined && (app.isHost || s.url.startsWith('local:'));
+  $('nextBtn').disabled = !canPlay() || !library.hasNext();
+  $('micBtn').disabled = $('camBtn').disabled = !can('webcam');
+  $('chatInput').disabled = !can('chat');
+  if (app.joined) $('chatInput').placeholder = can('chat') ? 'Message' : 'Chat is limited in this room';
+  const canChoose = app.joined && (can('player') || can('playlist') || /^(local|sync):/.test(s.url));
   $('sourceBtn').disabled = !canChoose;
 
   if (sourceKind === 'embed' && !playerError) {
@@ -523,7 +603,7 @@ async function countdown() {
 
 let peopleKey = '';
 function renderPeople() {
-  const key = JSON.stringify(app.people);
+  const key = JSON.stringify([app.people, myRank()]);
   setText($('peopleCount'), app.people.length ? `(${app.people.length})` : '');
   if (key === peopleKey) return;
   peopleKey = key;
@@ -533,7 +613,7 @@ function renderPeople() {
     who.className = 'who';
     who.textContent = person.name;
     row.append(who);
-    const tags = [person.host && ['host', 'Host'], person.id === clientId && ['', 'You']].filter(Boolean);
+    const tags = [person.host && ['host', 'Host'], !person.host && person.role === 'moderator' && ['', 'Mod'], person.id === clientId && ['', 'You']].filter(Boolean);
     for (const [kind, text] of tags) {
       const tag = document.createElement('span');
       tag.className = `tag ${kind}`;
@@ -544,7 +624,19 @@ function renderPeople() {
     av.className = 'av';
     av.setAttribute('aria-label', `Microphone ${person.mic ? 'on' : 'off'}, camera ${person.cam ? 'on' : 'off'}`);
     av.innerHTML = `<span class="${person.mic ? 'on' : ''}">${icon(person.mic ? 'mic' : 'micOff')}</span><span class="${person.cam ? 'on' : ''}">${icon(person.cam ? 'cam' : 'camOff')}</span>`;
+    const face = el('span', 'avatar', person.name.trim().charAt(0).toUpperCase() || '?');
+    row.prepend(face);
     row.append(av);
+    const self = person.id === clientId;
+    if (self || (myRank() > LEVELS[person.role] && myRank() > 0)) {
+      const more = el('button', 'icon-btn small');
+      more.type = 'button';
+      more.innerHTML = icon('more');
+      more.title = self ? 'Change your name' : `Manage ${person.name}`;
+      more.setAttribute('aria-label', more.title);
+      more.onclick = () => settings.openPerson(person);
+      row.append(more);
+    }
     return row;
   }));
 }
@@ -570,8 +662,29 @@ function callNote(text, ms = 9000) {
 const playAudio = () => { for (const audio of audios.values()) if (audio.paused) audio.play().catch(() => {}); };
 addEventListener('pointerdown', playAudio);
 
+const screens = new Map();
+function showScreen() {
+  const host = app.people.find(p => p.host && p.screen && p.id !== clientId);
+  const stream = host && screens.get(host.id);
+  const video = $('screenVideo');
+  const wanted = stream?.getVideoTracks().length ? stream : null;
+  video.hidden = !wanted;
+  if (video.srcObject !== wanted) {
+    video.srcObject = wanted;
+    // A local movie must not keep playing underneath the shared one.
+    if (wanted) { video.volume = sound.volume; video.muted = sound.muted; video.play().catch(() => renderStage()); }
+  }
+  if (wanted) player?.setVolume(0, true); else player?.setVolume(sound.volume, sound.muted);
+  renderStage();
+}
+$('screenVideo').addEventListener('playing', () => renderStage());
+
 const call = createCall({
   signal: (to, data) => send({ type: 'signal', to, data }),
+  onRemoteScreen(id, stream) {
+    if (stream) screens.set(id, stream); else screens.delete(id);
+    showScreen();
+  },
   onRemoteStream(id, stream) {
     if (!stream) {
       remoteStreams.delete(id);
@@ -594,14 +707,16 @@ const call = createCall({
   onPeerState(id, state) {
     if (state) peerStates.set(id, state); else peerStates.delete(id);
     if (state === 'failed') callNote('Could not connect camera and mic on this network. A TURN relay may be needed (see the README).', 0);
-    if (state === 'connected') callNote('');
+    // Only clear the network warning; permission and device messages must stay.
+    if (state === 'connected' && $('callNote').textContent.startsWith('Could not connect')) callNote('');
     renderBubbles();
   },
-  onLocalChange({ mic, cam, stream, busy }) {
+  onLocalChange({ mic, cam, screen, stream, busy }) {
+    setText($('shareScreenText'), screen ? 'Stop sharing' : 'Share that tab with the room');
     localStream = stream;
     setToggle($('micBtn'), mic, busy.audio, mic ? 'mic' : 'micOff', mic ? 'Mic on' : 'Mic off');
     setToggle($('camBtn'), cam, busy.video, cam ? 'cam' : 'camOff', cam ? 'Camera on' : 'Camera off');
-    send({ type: 'media', mic, cam });
+    send({ type: 'media', mic, cam, screen });
     const me = app.people.find(p => p.id === clientId);
     if (me) { me.mic = mic; me.cam = cam; }
     render();
@@ -649,7 +764,7 @@ const chat = (() => {
   const seen = new Set();
 
   const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  const visible = () => $('side').offsetParent !== null || getComputedStyle($('side')).display !== 'none';
+  const visible = () => !$('chatPanel').hidden && getComputedStyle($('side')).display !== 'none';
   const toBottom = () => { log.scrollTop = log.scrollHeight; $('newMessages').hidden = true; };
   const setUnread = count => {
     unread = count;
@@ -681,7 +796,8 @@ const chat = (() => {
         meta.append(name, time);
         item.append(meta);
       }
-      item.append(document.createTextNode(entry.text));
+      if (entry.suggestion) item.append(library.suggestion(entry.suggestion));
+      else item.append(richText(entry.text));
       last = entry;
     }
     log.append(item);
@@ -749,12 +865,13 @@ function showLobby({ error = '', keepRoom = false } = {}) {
   $('lobbyTitle').textContent = invited ? 'You’re invited to watch together' : 'Watch a film together, wherever you each are';
   $('lobbyText').textContent = invited
     ? `Room ${invited.toUpperCase()}. Add your name and join. Camera and microphone stay off until you turn them on.`
-    : 'Open a private room, send the link, and one of you runs the projector. No accounts.';
+    : 'Open a private room, send the link, and press play once. Everyone stays on the same second. No accounts.';
   $('primaryBtn').textContent = invited ? 'Join room' : 'Create a room';
   $('primaryBtn').disabled = false;
   $('codeForm').hidden = !!invited;
   $('newRoomBtn').hidden = !invited;
   $('lobbyError').textContent = error;
+  settings.renderRecent(!invited);
 }
 
 function startRoom(roomId, { mustExist = false } = {}) {
@@ -792,6 +909,7 @@ function enterRoom() {
   $('lobby').hidden = true;
   $('room').hidden = false;
   $('codeText').textContent = app.roomId.toUpperCase();
+  showTab('chat');
   paintIcons();
   peopleKey = '';
 }
@@ -874,8 +992,11 @@ for (const dialog of document.querySelectorAll('dialog')) {
 function openSource() {
   if ($('sourceBtn').disabled) return;
   $('linkError').textContent = '';
-  $('linkForm').querySelector('input').disabled = !app.isHost;
-  $('linkForm').querySelector('button').disabled = !app.isHost;
+  for (const field of $('linkForm').querySelectorAll('input, button')) field.disabled = !can('player');
+  $('uploadBtn').disabled = !can('playlist');
+  $('shareScreenBtn').hidden = !app.isHost || !navigator.mediaDevices?.getDisplayMedia;
+  $('syncKeyStatus').textContent = '';
+  $('syncKeyField').hidden = true;
   $('sourceDialog').showModal();
 }
 $('sourceBtn').onclick = openSource;
@@ -883,7 +1004,7 @@ $('emptyPick').onclick = () => ($('emptyPick').dataset.action === 'file' ? $('fi
 
 $('linkForm').addEventListener('submit', event => {
   event.preventDefault();
-  if (!app.isHost) return;
+  if (!can('player')) return;
   let url = $('linkInput').value.trim();
   if (!url) { $('linkError').textContent = 'Paste a link first.'; return; }
   if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
@@ -892,18 +1013,34 @@ $('linkForm').addEventListener('submit', event => {
     $('linkError').textContent = 'That does not look like a web link.';
     return;
   }
+  if ($('radioCheck').checked) url = `${url.split('#')[0]}#audio`;
   if (!send({ type: 'load', url })) { $('linkError').textContent = 'Still connecting. Try again in a moment.'; return; }
   $('linkInput').value = '';
   $('sourceDialog').close();
 });
 
 $('fileBtn').onclick = () => $('fileInput').click();
+$('extAdd').onclick = () => { openSource(); $('extInstall').scrollIntoView({ block: 'center' }); };
+$('extLater').onclick = () => { local.set('showroom.extLater', '1'); renderExtension(); };
+$('shareScreenBtn').onclick = () => {
+  if (call.state().screen) return call.stopScreen();
+  $('sourceDialog').close();
+  call.shareScreen();
+};
+$('syncKeyBtn').onclick = async () => {
+  const key = btoa(JSON.stringify({ s: location.origin, r: app.roomId, k: app.syncKey }));
+  $('syncKeyField').value = key;
+  const ok = await copy(key);
+  $('syncKeyField').hidden = ok;
+  if (!ok) $('syncKeyField').select();
+  $('syncKeyStatus').textContent = ok ? 'Sync key copied. It is yours alone.' : 'Copy the key above.';
+};
 $('fileInput').onchange = () => {
   const file = $('fileInput').files[0];
   $('fileInput').value = '';
   if (!file) return;
-  const matching = app.shared.url.startsWith('local:') && (!app.isHost || app.shared.url === `local:${file.name}`);
-  if (!app.isHost && !matching) return toast('Only the host can change the movie.');
+  const matching = app.shared.url.startsWith('local:') && (!can('player') || app.shared.url === `local:${file.name}`);
+  if (!can('player') && !matching) return toast('Only the host can change the movie.');
   if (localFile) URL.revokeObjectURL(localFile.url);
   const url = URL.createObjectURL(file);
   const forUrl = matching ? app.shared.url : `local:${file.name}`;
@@ -936,6 +1073,60 @@ $('fileInput').onchange = () => {
   probe.src = url;
 };
 
+$('uploadBtn').onclick = () => $('uploadInput').click();
+$('uploadInput').onchange = () => {
+  const file = $('uploadInput').files[0];
+  $('uploadInput').value = '';
+  if (!file) return;
+  const status = $('uploadStatus');
+  if (app.uploadLimit && file.size > app.uploadLimit) { status.textContent = `Files can be up to ${Math.round(app.uploadLimit / 1048576)} MB.`; return; }
+  const request = new XMLHttpRequest();
+  const bar = $('uploadBar');
+  const done = text => { status.textContent = text; bar.hidden = true; $('uploadBtn').disabled = false; };
+  request.open('POST', '/upload?' + new URLSearchParams({ room: app.roomId, key: app.syncKey, name: file.name }));
+  request.upload.onprogress = e => { if (e.lengthComputable) { bar.value = e.loaded / e.total; status.textContent = `Uploading ${Math.round(bar.value * 100)}%`; } };
+  request.onerror = () => done('The upload was interrupted. Try again.');
+  request.onload = () => {
+    let reply = {};
+    try { reply = JSON.parse(request.responseText); } catch { /* not ours */ }
+    if (request.status !== 200) return done(reply.error || 'The upload failed.');
+    const url = location.origin + reply.path;
+    send({ type: 'pl:add', url, title: reply.title });
+    if (can('player') && !app.shared.url) send({ type: 'load', url, meta: { title: reply.title } });
+    done(`${reply.title} is in the playlist.`);
+  };
+  bar.hidden = false;
+  bar.value = 0;
+  $('uploadBtn').disabled = true;
+  request.send(file);
+};
+
+/* =====================================================================
+   Tabs, search, room features
+   ===================================================================== */
+function showTab(name) {
+  for (const tab of $('tabs').children) {
+    const on = tab.dataset.tab === name;
+    tab.setAttribute('aria-selected', String(on));
+    $(`${tab.dataset.tab}Panel`).hidden = !on;
+  }
+  if (name === 'chat') chat.opened();
+}
+for (const tab of $('tabs').children) tab.onclick = () => showTab(tab.dataset.tab);
+
+const library = createLibrary({ app, send, can, canPlay, toast, openSource });
+const settings = createSettings({ app, send, can, myRank, clientId, local });
+
+function applyRoom(room) {
+  app.room = room;
+  document.documentElement.dataset.accent = room.accent;
+  setText($('roomTitle'), room.title || 'Showroom');
+  document.title = room.title ? `${room.title} · Showroom` : 'Showroom';
+  settings.remember(app.roomId, room);
+}
+
+$('nextBtn').onclick = () => send({ type: 'next' });
+
 /* =====================================================================
    Controls
    ===================================================================== */
@@ -947,7 +1138,7 @@ timeline.addEventListener('change', () => { scrubbing = false; command('seek', N
 timeline.addEventListener('blur', () => { scrubbing = false; });
 timeline.addEventListener('pointercancel', () => { scrubbing = false; });
 
-$('tapBtn').onclick = () => { blocked = false; sync(true); player?.play(); playAudio(); render(); };
+$('tapBtn').onclick = () => { if (!$('screenVideo').hidden) return $('screenVideo').play().then(renderStage, () => {}); blocked = false; sync(true); player?.play(); playAudio(); render(); };
 $('resyncBtn').onclick = () => {
   if (!app.joined) return reconnectNow();
   blocked = false;
@@ -964,7 +1155,10 @@ function renderSound() {
   $('muteBtn').setAttribute('aria-label', muted ? 'Unmute movie' : 'Mute movie');
   $('volume').value = sound.volume;
   fill($('volume'));
-  player?.ready && player.setVolume(sound.volume, sound.muted);
+  const shared = $('screenVideo');
+  shared.volume = sound.volume;
+  shared.muted = sound.muted;
+  if (shared.hidden) player?.ready && player.setVolume(sound.volume, sound.muted);
 }
 function setIconButton(button, name) { button.dataset.icon = name; button.dataset.painted = name; button.innerHTML = icon(name); }
 $('muteBtn').onclick = () => {
@@ -1026,8 +1220,14 @@ for (const name of ['fullscreenchange', 'webkitfullscreenchange']) {
 }
 
 addEventListener('keydown', event => {
-  if (!app.inRoom || event.target.closest('input, button, dialog, .bubble')) return;
-  if (event.code === 'Space' || event.key === 'k') { event.preventDefault(); togglePlay(); }
+  if (!app.inRoom || event.ctrlKey || event.metaKey || event.altKey || event.target.closest('input, select, button, a, dialog, .bubble')) return;
+  const key = event.key.toLowerCase();
+  if (key === 's') { event.preventDefault(); $('searchInput').focus(); }
+  else if (key === 'q') { event.preventDefault(); openSource(); }
+  else if (key === 'f') $('fullBtn').click();
+  else if (key === 'n') { if (!$('nextBtn').disabled) $('nextBtn').click(); }
+  else if (key === 'c') { showTab('chat'); if (getComputedStyle($('chatToggle')).display !== 'none') $('chatToggle').click(); else $('chatInput').focus(); event.preventDefault(); }
+  else if (event.code === 'Space' || event.key === 'k') { event.preventDefault(); togglePlay(); }
   else if (event.key === 'ArrowLeft') skip(-10);
   else if (event.key === 'ArrowRight') skip(10);
   else if (event.key === 'Escape') setImmersive(false);
@@ -1054,6 +1254,7 @@ async function requestWakeLock() {
 setInterval(requestWakeLock, 5000);
 
 /* ---------- start ---------- */
+for (const button of document.querySelectorAll('[data-guide]')) button.onclick = () => $('guideDialog').showModal();
 paintIcons();
 renderSound();
 $('nameInput').value = local.get('showroom.name') || '';

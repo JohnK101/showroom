@@ -57,6 +57,8 @@ Every one is optional. See `.env.example`.
 
 ## Deployment
 
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/JohnK101/showroom)
+
 Any host that runs a long-lived Node process with WebSockets will do.
 
 - Build command: `npm install`. Start command: `npm start`. Health check: `/healthz`.

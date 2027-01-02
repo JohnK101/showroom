@@ -706,7 +706,7 @@ const call = createCall({
   },
   onPeerState(id, state) {
     if (state) peerStates.set(id, state); else peerStates.delete(id);
-    if (state === 'failed') callNote('Could not connect camera and mic on this network. A TURN relay may be needed (see the README).', 0);
+    if (state === 'failed') callNote('Could not connect camera and mic between these networks. The movie and chat still work, so talk on a normal phone call.', 0);
     // Only clear the network warning; permission and device messages must stay.
     if (state === 'connected' && $('callNote').textContent.startsWith('Could not connect')) callNote('');
     renderBubbles();

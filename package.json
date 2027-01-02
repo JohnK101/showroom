@@ -1,8 +1,14 @@
 {
-  "name": "movie-room",
-  "version": "1.0.0",
+  "name": "showroom",
+  "version": "2.0.0",
   "private": true,
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" },
+  "description": "Private watch-together rooms with host-led playback",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test test/server.test.js"
+  },
+  "engines": { "node": ">=18.11" },
   "dependencies": { "ws": "^8.18.0" }
 }

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#111013">
+<title>Showroom</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<!-- Entry: create or join -->
+<main id="lobby" hidden>
+  <div class="lobby-intro">
+    <p class="wordmark">Showroom</p>
+    <h1 id="lobbyTitle">Watch a film together, wherever you each are</h1>
+    <p id="lobbyText">Open a private room, send the link, and one of you runs the projector. No accounts.</p>
+  </div>
+  <div class="lobby-panel">
+    <form id="lobbyForm" novalidate>
+      <label for="nameInput">Your name</label>
+      <input id="nameInput" maxlength="24" autocomplete="nickname" enterkeyhint="go" placeholder="What should they call you?">
+      <button id="primaryBtn" class="btn primary" type="submit">Create a room</button>
+      <p id="lobbyError" class="form-error" role="alert"></p>
+    </form>
+    <form id="codeForm" novalidate>
+      <label for="codeInput">Have a code?</label>
+      <div class="field-row">
+        <input id="codeInput" maxlength="300" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" placeholder="Room code or link">
+        <button class="btn" type="submit">Join</button>
+      </div>
+    </form>
+    <button id="newRoomBtn" class="btn quiet" type="button" hidden>Start a different room instead</button>
+  </div>
+</main>
+
+<!-- The room -->
+<div id="room" hidden>
+  <header class="topbar">
+    <p class="wordmark">Showroom</p>
+    <button id="codeBtn" class="room-code" type="button" title="Invite">
+      <span class="sr-only">Room code</span><span id="codeText"></span>
+    </button>
+    <span id="connection" class="status" data-state="connecting" role="status"><i></i><span id="connectionText">Connecting</span></span>
+    <button id="inviteBtn" class="btn primary compact" type="button"><span data-icon="link"></span><span>Invite</span></button>
+    <button id="leaveBtn" class="icon-btn" type="button" title="Leave room" aria-label="Leave room" data-icon="leave"></button>
+  </header>
+
+  <section class="theatre">
+    <div id="stage">
+      <div id="screen">
+        <div id="player"></div>
+        <div id="shield"></div>
+      </div>
+      <div id="emptyState" class="stage-message">
+        <h2 id="emptyTitle">Nothing playing yet</h2>
+        <p id="emptyText"></p>
+        <div class="stage-actions">
+          <button id="emptyPick" class="btn primary" type="button">Choose a movie</button>
+        </div>
+      </div>
+      <div id="loading" class="stage-loading" hidden><span class="spinner"></span><span id="loadingText">Loading</span></div>
+      <button id="tapBtn" class="btn primary stage-cta" type="button" hidden><span data-icon="play"></span><span id="tapText">Tap to join playback</span></button>
+      <div id="countdown" aria-live="assertive"></div>
+      <div id="reactionLayer" aria-hidden="true"></div>
+      <div id="bubbleLayer"></div>
+    </div>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <div class="deck">
+      <div class="timeline-row">
+        <span id="timeNow" class="time">0:00</span>
+        <div class="scrubber">
+          <input id="timeline" type="range" min="0" max="1000" value="0" step="0.1" aria-label="Movie timeline" disabled>
+        </div>
+        <span id="timeTotal" class="time">0:00</span>
+      </div>
+      <div class="controls">
+        <div class="group transport">
+          <button id="backBtn" class="icon-btn" type="button" aria-label="Rewind 10 seconds" title="Rewind 10 seconds" data-icon="back"></button>
+          <button id="playBtn" class="icon-btn play" type="button" aria-label="Play" data-icon="play"></button>
+          <button id="forwardBtn" class="icon-btn" type="button" aria-label="Forward 10 seconds" title="Forward 10 seconds" data-icon="forward"></button>
+        </div>
+        <p id="roleText" class="role"></p>
+        <div class="group screen-tools">
+          <button id="muteBtn" class="icon-btn" type="button" aria-label="Mute movie" title="Movie sound, this device only" data-icon="volume"></button>
+          <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Movie volume, this device only">
+          <button id="resyncBtn" class="icon-btn" type="button" aria-label="Re-sync" title="Re-sync with the room" data-icon="sync"></button>
+          <button id="sourceBtn" class="icon-btn" type="button" aria-label="Choose movie" title="Choose movie" data-icon="film"></button>
+          <button id="fullBtn" class="icon-btn" type="button" aria-label="Full screen" title="Full screen" data-icon="full"></button>
+        </div>
+      </div>
+      <div class="call-bar">
+        <button id="micBtn" class="toggle" type="button" aria-pressed="false"><span data-icon="micOff"></span><span class="label">Mic off</span></button>
+        <button id="camBtn" class="toggle" type="button" aria-pressed="false"><span data-icon="camOff"></span><span class="label">Camera off</span></button>
+        <button id="bubblesBtn" class="toggle" type="button" aria-pressed="true"><span data-icon="bubbles"></span><span class="label">Bubbles</span></button>
+        <button id="chatToggle" class="toggle chat-toggle" type="button" aria-pressed="false"><span data-icon="chat"></span><span class="label">Chat</span><b id="unread" hidden></b></button>
+      </div>
+      <p id="callNote" class="call-note" role="status" hidden></p>
+    </div>
+  </section>
+
+  <aside id="side" aria-label="People and chat">
+    <div class="people-head">
+      <h2>In the room <span id="peopleCount"></span></h2>
+      <button id="chatClose" class="icon-btn" type="button" aria-label="Close chat" data-icon="close"></button>
+      <ul id="people"></ul>
+    </div>
+    <div class="log-wrap">
+      <ol id="log" aria-live="polite"></ol>
+      <p id="logEmpty">No messages yet. Say hello, or react while you watch.</p>
+      <button id="newMessages" class="btn compact" type="button" hidden><span data-icon="down"></span>New messages</button>
+    </div>
+    <div id="reactions" role="group" aria-label="Quick reactions">
+      <button type="button" aria-label="Love">❤️</button>
+      <button type="button" aria-label="Laugh">😂</button>
+      <button type="button" aria-label="Surprised">😮</button>
+      <button type="button" aria-label="Moved">🥺</button>
+      <button type="button" aria-label="Applause">👏</button>
+      <button type="button" aria-label="Popcorn">🍿</button>
+    </div>
+    <form id="chatForm">
+      <input id="chatInput" maxlength="500" autocomplete="off" enterkeyhint="send" placeholder="Message" aria-label="Message">
+      <button class="icon-btn send" type="submit" aria-label="Send" data-icon="send"></button>
+    </form>
+  </aside>
+</div>
+
+<dialog id="inviteDialog" aria-labelledby="inviteTitle">
+  <div class="dialog-head"><h2 id="inviteTitle">Invite someone</h2><button class="icon-btn" type="button" data-close aria-label="Close" data-icon="close"></button></div>
+  <p>Send this link. They open it on a phone or computer, type a name, and they are in.</p>
+  <label for="inviteLink">Invitation link</label>
+  <input id="inviteLink" readonly>
+  <div class="dialog-actions">
+    <button id="copyLinkBtn" class="btn primary" type="button"><span data-icon="copy"></span><span>Copy link</span></button>
+    <button id="shareBtn" class="btn" type="button"><span data-icon="share"></span><span>Share</span></button>
+  </div>
+  <div class="code-line"><span>Room code</span><strong id="inviteCode"></strong><button id="copyCodeBtn" class="btn quiet compact" type="button">Copy code</button></div>
+  <p id="inviteStatus" class="dialog-status" role="status"></p>
+</dialog>
+
+<dialog id="sourceDialog" aria-labelledby="sourceTitle">
+  <div class="dialog-head"><h2 id="sourceTitle">Choose a movie</h2><button class="icon-btn" type="button" data-close aria-label="Close" data-icon="close"></button></div>
+  <form id="linkForm" novalidate>
+    <label for="linkInput">Video link</label>
+    <div class="field-row">
+      <input id="linkInput" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" placeholder="YouTube or a direct video file">
+      <button class="btn primary" type="submit">Load</button>
+    </div>
+    <p id="linkError" class="form-error" role="alert"></p>
+  </form>
+  <p class="hint">YouTube and direct video files (MP4, WebM, HLS and others your browser can play) stay in sync. Other web pages can be shown when the site allows it, but cannot be synchronised.</p>
+  <div class="or">or</div>
+  <button id="fileBtn" class="btn wide" type="button"><span data-icon="file"></span><span>Use a file on this device</span></button>
+  <p class="hint">Nothing is uploaded. Everyone in the room has to choose their own copy of the same movie.</p>
+</dialog>
+<input id="fileInput" type="file" accept="video/*,.mkv" hidden>
+
+<div id="audioSink" hidden></div>
+<noscript><p class="noscript">Showroom needs JavaScript.</p></noscript>
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>

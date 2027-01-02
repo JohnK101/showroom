@@ -66,6 +66,8 @@ const FILES = new Map([
   ['/js/settings.js', ['js/settings.js', 'text/javascript; charset=utf-8']],
   ['/js/text.js', ['js/text.js', 'text/javascript; charset=utf-8']],
   ['/font.woff2', ['font.woff2', 'font/woff2']],
+  ['/display.woff2', ['display.woff2', 'font/woff2']],
+  ['/js/nights.js', ['js/nights.js', 'text/javascript; charset=utf-8']],
   ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
   ['/icon-192.png', ['icon-192.png', 'image/png']],
   ['/icon-512.png', ['icon-512.png', 'image/png']],
